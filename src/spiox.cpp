@@ -885,8 +885,10 @@ arma::uvec SpIOX::upd_theta_metrop_conditional(){
 }
 
 arma::uvec SpIOX::upd_theta_collapsed(bool sample_beta){
-  // Per-outcome RAM Metropolis for theta_j with Sigma ~ IW(I, q) integrated out.
-  // Partitioning Sigma at outcome j: sigma2 = Sigma_{j|-j} ~ IG(q/2, 1/2), c | sigma2 ~ N(0, sigma2 I), and
+  // Per-outcome RAM Metropolis for theta_j with Sigma ~ IW(psi I, nu) integrated out (psi = sig_psi, nu = sig_nu:
+  // Jeffreys, psi = nu = 0, in the response model; IW(I, q) in the latent models; see spiox.h).
+  // Partitioning Sigma at outcome j: sigma2 = Sigma_{j|-j} ~ IG(nu/2, psi/2), c | sigma2 ~ N(0, sigma2/psi I) (flat
+  // for psi = 0; under Jeffreys the joint prior of (c, sigma2) is sigma2^{-(q+1)/2}), and
   //   response, sample_beta : H_j y_j           = H_j X beta_j + V_-j c + sigma e   (flat prior on beta_j)
   //   response, B fixed     : H_j (y_j - X b_j) =                V_-j c + sigma e
   //   latent                : H_j w_j           =                V_-j c + sigma e
@@ -932,7 +934,7 @@ arma::uvec SpIOX::upd_theta_collapsed(bool sample_beta){
   }
   
   // Bayesian regression of the whitened outcome j on Z = [H_j X, V_-j]:
-  // Lambda_n = Z^T Z + diag(0_pX, I_{q-1}), a_n = (q + n - pX)/2, b_n = 1/2 + (yt^T yt - m_n^T Lambda_n m_n)/2,
+  // Lambda_n = Z^T Z + diag(0_pX, psi I_{q-1}), a_n = (nu + n - pX)/2, b_n = psi/2 + (yt^T yt - m_n^T Lambda_n m_n)/2,
   // log target = log|H_j| - 1/2 log|Lambda_n| - a_n log b_n (+ const)
   struct RegStats { arma::vec mn; arma::mat Lc; double an, bn, lp; };
   auto reg_stats = [&](const DagGP& dg, unsigned int j) -> RegStats {
@@ -940,7 +942,7 @@ arma::uvec SpIOX::upd_theta_collapsed(bool sample_beta){
     arma::vec tj = (latent_model > 0) ? arma::vec(W.col(j)) : 
       (use_X ? arma::vec(Y.col(j)) : arma::vec(YXB.col(j)));
     arma::vec yt = dg.H_times_A(tj);
-    r.an = 0.5 * ((double)q + (double)n - (double)pX);
+    r.an = 0.5 * (sig_nu + (double)n - (double)pX);
     if(k > 0){
       arma::mat Z(n, k);
       if(use_X){
@@ -954,15 +956,15 @@ arma::uvec SpIOX::upd_theta_collapsed(bool sample_beta){
       }
       arma::mat Ln = Z.t() * Z;
       for(int i=pX; i<k; i++){
-        Ln(i, i) += 1.0;
+        Ln(i, i) += sig_psi;
       }
       r.Lc = arma::chol(arma::symmatu(Ln), "lower");
       arma::vec w = arma::solve(arma::trimatl(r.Lc), Z.t() * yt);
       r.mn = arma::solve(arma::trimatu(r.Lc.t()), w);
-      r.bn = 0.5 + 0.5 * (arma::dot(yt, yt) - arma::dot(w, w));
+      r.bn = 0.5 * sig_psi + 0.5 * (arma::dot(yt, yt) - arma::dot(w, w));
       r.lp = 0.5 * dg.precision_logdeterminant - arma::accu(arma::log(r.Lc.diag())) - r.an * std::log(r.bn);
     } else {
-      r.bn = 0.5 + 0.5 * arma::dot(yt, yt);
+      r.bn = 0.5 * sig_psi + 0.5 * arma::dot(yt, yt);
       r.lp = 0.5 * dg.precision_logdeterminant - r.an * std::log(r.bn);
     }
     return r;
@@ -1606,7 +1608,8 @@ void SpIOX::W_centering(){
 }
 
 void SpIOX::update_Sigma_iwishart(){
-  arma::mat Smean = V.t() * V + arma::eye(V.n_cols, V.n_cols);
+  // Sigma | V ~ IW(psi I + V^T V, n + nu) under the prior IW(psi I, nu) (Jeffreys in the response model; see spiox.h)
+  arma::mat Smean = V.t() * V + sig_psi * arma::eye(V.n_cols, V.n_cols);
   arma::mat Q_mean_post;
   
   try { 
@@ -1617,8 +1620,8 @@ void SpIOX::update_Sigma_iwishart(){
     Rcpp::stop("Error in inv_sympd within sample_Sigma_iwishart \n");
   }
   
-  double df_post = n + (V.n_cols);
-  
+  double df_post = n + sig_nu;
+
   Q = arma::symmatu(arma::wishrnd(Q_mean_post, df_post));
   Si = arma::chol(Q, "lower");
   S = arma::inv(arma::trimatl(Si));
@@ -1652,10 +1655,10 @@ void SpIOX::update_Sigma_vi(){
       }
     }
     
-    Sigma_UQ = arma::eye(q, q) + V.t() * V + arma::symmatu(E2);
+    Sigma_UQ = sig_psi * arma::eye(q, q) + V.t() * V + arma::symmatu(E2);   // prior IW(psi I, nu); see spiox.h
   }
-  
-  double df_post = q + n;
+
+  double df_post = sig_nu + n;
   Sigma = Sigma_UQ / (df_post - q - 1);  
   Q = arma::symmatu(df_post * arma::inv_sympd(Sigma_UQ));
   Si = arma::chol(Q, "lower");
@@ -1669,106 +1672,88 @@ void SpIOX::update_Sigma_vi(){
 
 
 void SpIOX::sample_Y_misaligned(const arma::uvec& theta_changed){
-  // precompute stuff in parallel so we can do fast sequential sampling after
+  // Gibbs update of the missing entries of Y, one row at a time, given the rest of Y.
+  // For row i with Markov blanket b_1..b_K, the q residuals x = (Y - XB)_i have, given everything else, precision
+  //   R = Q o R0,  R0(r, s) = <col_i(H_r), col_i(H_s)>,
+  // and linear term h with
+  //   h_r = - sum_s Q(r, s) sum_k <col_i(H_r), col_{b_k}(H_s)> (Y - XB)(b_k, s).
+  // The missing entries m given the available ones a are drawn in canonical form,
+  //   x_m | x_a ~ N(R_mm^{-1} (h_m - R_ma x_a), R_mm^{-1}),
+  // which needs only the rows of R and h that belong to missing entries: O(q K) inner products per missing entry,
+  // computed fresh every sweep (they depend on Q), instead of q x q and q x qK blocks per row.
+  // The inner products do not depend on Y, so they are computed in parallel up front; the sweep over rows stays
+  // sequential because blankets overlap. Same conditional as the covariance-form version this replaces.
+  // Each row conditions on the newest values of its blanket (YXB is refreshed row by row). Refreshing YXB only after
+  // the sweep made every row condition on stale neighbours: a synchronous (Jacobi-type) update whose stationary
+  // distribution is wrong where missing entries neighbour each other (too rough, too little variance; in smooth
+  // fields this inflated alpha several-fold), and which amplified bad starting values.
   int nfill = rows_with_missing.n_elem;
   arma::mat mvnorm = arma::randn(q, nfill);
   
-  // for numerical stability --
-  arma::vec col_sd(q);
-  arma::vec col_mean(q); // residual mean, should be ~0 but just in case
+  // sparse column inner product <col_a(A), col_b(B)> on col-major Eigen matrices
+  auto dot_cols = [](const Eigen::SparseMatrix<double>& A, int colA,
+                     const Eigen::SparseMatrix<double>& Bm, int colB) -> double {
+    double acc = 0.0;
+    Eigen::SparseMatrix<double>::InnerIterator ia(A, colA), ib(Bm, colB);
+    while (ia && ib) {
+      if (ia.row() == ib.row()) { acc += ia.value() * ib.value(); ++ia; ++ib; }
+      else if (ia.row() < ib.row())                                ++ia;
+      else                                                         ++ib;
+    }
+    return acc;
+  };
   
-  for(int j = 0; j < q; j++){
-    arma::uvec av = avail_by_outcome(j);
-    // residuals for available observations
-    arma::vec resid_j = Y(av, arma::uvec({(unsigned)j})) - 
-      X.rows(av) * B.col(j);
-    col_sd(j) = arma::stddev(resid_j);
-    col_mean(j) = arma::mean(resid_j);
-    if(col_sd(j) < 1e-10) col_sd(j) = 1.0;
-  }
-  // 
-
-  arma::field<arma::mat> Hw(nfill);
-  arma::field<arma::mat> Rw(nfill);
-  arma::field<arma::mat> invcholP(nfill);
-  
-  
-  if(arma::any(theta_changed != 0)){
-    
-    // perform this update if theta has changed and we need to recompute the
-    // GP-related matrices that depend on it
-    cache_blanket_comps(theta_changed);
-  }
-  
+  arma::field<arma::mat> Rm(nfill);       // |m| x q: rows of R for the missing entries
+  arma::field<arma::cube> Cm(nfill);      // K x q x |m|: Q(r, s) <col_i(H_r), col_{b_k}(H_s)>
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for schedule(dynamic) num_threads(num_threads)
 #endif
   for(int ix=0; ix<nfill; ix++){
-    // this row has missing data
-    int i = rows_with_missing(ix);
-    Rw(ix) = Q % Rw_no_Q(ix);
-    // assume all the same dag otherwise we go cray
-    arma::uvec mblanket = daggps[0].mblanket(i);
-    int mbsize = mblanket.n_elem;
-    arma::mat Pblanket = arma::zeros(q, q*mbsize);
-    
-    for (int s = 0; s < q; ++s) {
-      int startcol = s * mbsize;
-      int endcol = (s + 1) * mbsize - 1;
-      Pblanket.cols(startcol, endcol) = arma::diagmat(Q.col(s)) * Pblanket_no_Q(ix).cols(startcol, endcol);
+    const int i = rows_with_missing(ix);
+    const arma::uvec& mblanket = daggps[0].mblanket(i);
+    const int K = mblanket.n_elem;
+    const arma::uvec mis = arma::find(missing_mat.row(i) == 1);
+    Rm(ix).set_size(mis.n_elem, q);
+    Cm(ix).set_size(K, q, mis.n_elem);
+    for(unsigned int t = 0; t < mis.n_elem; t++){
+      const unsigned int r = mis(t);
+      const Eigen::SparseMatrix<double>& Hr = daggps[r].H_eigen;
+      for(unsigned int s = 0; s < q; s++){
+        const Eigen::SparseMatrix<double>& Hs = daggps[s].H_eigen;
+        Rm(ix)(t, s) = Q(r, s) * dot_cols(Hr, i, Hs, i);
+        for(int k = 0; k < K; k++) Cm(ix)(k, s, t) = Q(r, s) * dot_cols(Hr, i, Hs, mblanket(k));
+      }
     }
-    Hw(ix) = - Pblanket;
-    invcholP(ix) = arma::inv(
-      arma::trimatl(arma::chol(Rw(ix), "lower")));
   }
   
   // visit every location with missing data and fill 
   // conditional on what's available and markov blanket
   for(int ix=0; ix<nfill; ix++){
     arma::vec rnormq = mvnorm.col(ix); // preloaded sample size q
-    // this row has missing
-    int i = rows_with_missing(ix);
-    arma::uvec mblanket = daggps[0].mblanket(i);
-    arma::mat YXB_others = YXB.rows(mblanket);
+    const int i = rows_with_missing(ix);
+    const arma::uvec& mblanket = daggps[0].mblanket(i);
+    const arma::mat YXB_others = YXB.rows(mblanket);
+    const arma::uvec which_missing = arma::find(missing_mat.row(i) == 1);
+    const arma::uvec which_availab = arma::find(missing_mat.row(i) == 0);
+    const unsigned int nm = which_missing.n_elem;
     
-    arma::uvec which_missing = arma::find(missing_mat.row(i) == 1);
-    if(which_missing.n_elem == q){
-      // everything missing!
-      arma::mat meancomp = invcholP(ix) * Hw(ix) * arma::vectorise( YXB_others );
-      Y.row(i) = arma::trans(invcholP(ix).t() * (meancomp + rnormq)) + X.row(i) * B;
+    arma::vec rhs(nm);
+    for(unsigned int t = 0; t < nm; t++) rhs(t) = - arma::accu(Cm(ix).slice(t) % YXB_others);
+    arma::vec Yall = arma::trans(YXB.row(i));
+    if(which_availab.n_elem > 0) rhs -= Rm(ix).cols(which_availab) * Yall(which_availab);
+    const arma::mat Rmm = arma::symmatu(arma::mat(Rm(ix).cols(which_missing)));
+    const arma::mat L = arma::chol(Rmm, "lower");
+    const arma::vec mean = arma::solve(arma::trimatu(L.t()), arma::solve(arma::trimatl(L), rhs));
+    if(which_availab.n_elem == 0){
+      // everything missing: same square root of R^{-1} as before (L^{-T})
+      Yall = mean + arma::solve(arma::trimatu(L.t()), rnormq);
     } else {
-      // some data available at this location
-      arma::mat joint_cov = invcholP(ix).t() * invcholP(ix);
-      arma::vec joint_mean = joint_cov * Hw(ix) * arma::vectorise( YXB_others );
-      
-      arma::uvec which_availab = arma::find(missing_mat.row(i) == 0);
-      
-      arma::mat Ckk = joint_cov(which_availab, which_availab);
-      arma::mat Ckx = joint_cov(which_availab, which_missing);
-      arma::mat Cxx = joint_cov(which_missing, which_missing);
-      arma::mat HmatT = arma::solve(Ckk, Ckx);
-      
-      arma::mat cholRmat = arma::chol(arma::symmatu(Cxx - Ckx.t() * HmatT), "lower");
-      
-      arma::vec Yall = arma::trans(YXB.row(i));
-      Yall(which_missing) = joint_mean(which_missing) + 
-        HmatT.t() * (Yall(which_availab) - joint_mean(which_availab)) + 
-        cholRmat * rnormq(which_missing);
-      
-      Y.row(i) = Yall.t() + X.row(i) * B;
+      // some data available: same square root as before (lower Cholesky factor of the conditional covariance)
+      const arma::mat cholRmat = arma::chol(arma::inv_sympd(Rmm), "lower");
+      Yall(which_missing) = mean + cholRmat * rnormq(which_missing);
     }
-    
-    // for numerical stability 
-    for(unsigned jj = 0; jj < which_missing.n_elem; jj++){
-      unsigned j = which_missing(jj);
-      // fitted value for this observation and outcome
-      double fitted_ij = arma::dot(X.row(i), B.col(j));
-      double lo = fitted_ij + col_mean(j) - 3.0 * col_sd(j);
-      double hi = fitted_ij + col_mean(j) + 3.0 * col_sd(j);
-      double val = Y(i, j);
-      Y(i, j) = val < lo ? lo : (val > hi ? hi : val);
-    }
-    
+    Y.row(i) = Yall.t() + X.row(i) * B;
+    YXB.row(i) = Yall.t();                       // later rows in this sweep condition on these values
   }
   
   YXB = Y - X*B;
@@ -1838,7 +1823,10 @@ void SpIOX::response_gibbs(int it, int sample_sigma, bool sample_beta, bool upda
   // update atoms for theta
   tstart = std::chrono::steady_clock::now();
   arma::uvec theta_has_changed = arma::zeros<arma::uvec>(q);
-  if(update_theta){
+  if(clu_on){                       // outcome clusters sharing theta (cluster.cpp), Sigma (and B_M) integrated out
+    theta_has_changed = clu_step(it, update_theta, sample_beta);
+    update_Sigma_iwishart();
+  } else if(update_theta){
     if(sample_sigma > 0){
       // Sigma (and beta_j if sample_beta) integrated out of the theta step, then Sigma | theta, B, Y
       theta_has_changed = upd_theta_collapsed(sample_beta);
@@ -1891,7 +1879,10 @@ void SpIOX::latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update
   // update atoms for theta
   tstart = std::chrono::steady_clock::now();
   arma::uvec theta_has_changed = arma::zeros<arma::uvec>(q);
-  if(update_theta){
+  if(clu_on){                       // outcome clusters sharing theta (cluster.cpp), Sigma integrated out
+    theta_has_changed = clu_step(it, update_theta, false);
+    update_Sigma_iwishart();
+  } else if(update_theta){
     if(sample_sigma > 0){
       // Sigma integrated out of the theta step (W prior is matrix-t in V = [H_j w_j]), then Sigma | theta, W
       theta_has_changed = upd_theta_collapsed(false);

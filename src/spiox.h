@@ -1,6 +1,7 @@
 #include "omp_import.h"
 #include "sparse_solvers.h"
 #include "daggp.h"
+#include "alpha_cache.h"
 #include "ramadapt.h"
 
 #include <memory>
@@ -251,6 +252,13 @@ public:
   
   // latent model
   int latent_model; // 0: response, 1: block, 2: row seq, 3: col seq
+  // Sigma prior IW(sig_psi I, sig_nu), set in the constructor:
+  //   response model: Jeffreys |Sigma|^{-(q+1)/2} (psi = nu = 0). Sigma is the covariance of the data. IW(I, q) implies
+  //     a prior on each sd, given the correlations, proportional to sd^-q, which for long-range outcomes moved the posterior
+  //     along the weakly identified variance-range-nugget ridge (too small Sigma_jj, too large phi and alpha, poor coverage).
+  //   latent models: IW(I, q) (psi = 1, nu = q). Sigma is a latent variance component next to the nugget, and Jeffreys
+  //     would leave the posterior improper at Sigma -> 0.
+  double sig_psi = 1.0, sig_nu = 0.0;
   // For the block latent model (latent_model = 1):
   //   joint_BW = true  (default): sample (B, W) jointly via gibbs_BW_block.
   //   joint_BW = false          : blocked route — B|W (conjugate update_B),
@@ -366,6 +374,42 @@ public:
   // --------
   
   
+  // -------------- outcome clusters sharing theta (cluster.cpp; MCMC, latent and response models)
+  // Off by default (clu_on = false); the sampler is then exactly the original one. With J < q outcome j uses
+  // theta_{clu_z(j)}, clu_dg[c] is cluster c's Vecchia factor, and labels and theta_c are sampled with Sigma integrated out.
+  bool clu_on = false;
+  int clu_J = 0;
+  bool clu_sample_labels = false;
+  double clu_e0 = 1.0;                       // cluster weights ~ Dirichlet(e0/J), integrated out
+  arma::uvec clu_z;                          // length q, labels in 0..J-1
+  arma::mat clu_theta;                       // 4 x J
+  std::vector<DagGP> clu_dg, clu_dg_alt;     // J factors and their proposal copies
+  std::vector<RAMAdapt> clu_adapt;           // J adaptive proposals
+  arma::umat clu_counts;                     // J x 2: theta_c proposals, acceptances
+  long clu_label_moves = 0;
+  arma::uvec clu_elem;                       // theta rows shared within clusters (sampled ones; alpha excluded if separate)
+  arma::mat clu_bounds;                      // their rows of c_theta_unif_bounds
+  // alpha per outcome inside the clusters (response model with alpha sampled): cluster c keeps a tridiagonal cache of
+  // its parent correlation blocks (alpha_cache.h) instead of a factor, and outcome j's factor is daggps[j] at
+  // (theta_c, alpha_j)
+  bool clu_alpha_sep = false;
+  arma::mat clu_alpha_bounds;                // 1 x 2
+  std::vector<AlphaCache> clu_ac;            // caches at theta_c (clu_acid maps clusters to them)
+  AlphaCache clu_ac_alt;                     // proposal cache
+  std::vector<RAMAdapt> clu_alpha_adapt;     // q one-dimensional proposals for alpha_j
+  arma::umat clu_alpha_counts;               // q x 2: alpha_j proposals, acceptances
+  arma::uvec clu_acid;                       // cache of each cluster in clu_ac (shared when theta_c is fixed and equal)
+  bool clu_report = true;                    // false: alpha-only fast path without clusters (outputs alpha_counts only)
+  arma::uvec clu_step_sep(int it, bool update_theta, bool sample_beta);
+  bool clu_sep_start(bool strict);
+  void clu_alpha_only();
+  void clu_setup(int n_clusters, const Rcpp::Nullable<Rcpp::IntegerVector>& cluster_start, double e0, bool sample_Sigma);
+  void clu_add_output(Rcpp::List& out, const arma::umat& clusters) const;
+  void clu_init(int J, const arma::uvec& z_start, double e0);
+  void clu_sync_theta();                     // theta.col(j) = clu_theta.col(clu_z(j))
+  void clu_prior_draw(int c);                // empty cluster: theta_c from its prior, factor rebuilt
+  arma::uvec clu_step(int it, bool update_theta, bool sample_beta);   // theta_c (and B_M), labels; Sigma integrated out
+  
   // -------------- run 1 gibbs iteration based on current values
   void response_gibbs(int it, int sample_sigma, bool sample_beta, bool update_theta, bool sample_tausq=false);
   void latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update_theta, bool sample_tausq=false);
@@ -445,6 +489,8 @@ public:
     }
     
     latent_model = latent_model_choice; // latent model?
+    sig_psi = (latent_model == 0) ? 0.0 : 1.0;
+    sig_nu  = (latent_model == 0) ? 0.0 : (double) q;
 
     manage_missing_data();
     
@@ -477,6 +523,21 @@ public:
     // continue with other init
     B = Beta_start;
     E_B = B;
+    // response model: missing entries start at a per-outcome least-squares fit to the observed values (mean if that
+    // fails), not at 0. At 0 they are far from the data whenever its mean is not near 0, and the first theta, B and
+    // Sigma steps (which run before the first imputation) would see huge residuals there.
+    if(latent_model == 0 && Y_needs_filling){
+      for(unsigned int j = 0; j < q; j++){
+        const arma::uvec mis = arma::find(missing_mat.col(j) == 1);
+        const arma::uvec& av = avail_by_outcome(j);
+        if(mis.n_elem == 0) continue;
+        const arma::vec yav = Y(av, arma::uvec({j}));
+        arma::vec bj;
+        const bool ok = av.n_elem >= X.n_cols && arma::solve(bj, X.rows(av), yav, arma::solve_opts::no_approx);
+        if(ok) Y(mis, arma::uvec({j})) = X.rows(mis) * bj;
+        else   Y(mis, arma::uvec({j})).fill(av.n_elem ? arma::mean(yav) : 0.0);
+      }
+    }
     YXB = Y - X * B;
     
     B_Var = 1000 * arma::ones(arma::size(B));
@@ -523,8 +584,8 @@ public:
     Pblanket_no_Q = arma::field<arma::mat> (nfill);
     
     arma::uvec updater = arma::ones<arma::uvec>(q);
-    if(latent_model | Y_needs_filling){
-      // first time making markov blanket cache
+    if(latent_model){
+      // first time making markov blanket cache (the response model's imputation computes what it needs itself)
       cache_blanket_comps(updater);
     }
     

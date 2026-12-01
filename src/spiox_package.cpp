@@ -104,7 +104,10 @@ Rcpp::List spiox_response(const arma::mat& Y,
                     bool sample_Beta = true,
                     bool sample_Sigma = true,
                     const arma::uvec& update_Theta = arma::ones<arma::uvec>(4),
-                    int num_threads = 1){
+                    int num_threads = 1,
+                    int n_clusters = 0,
+                    Rcpp::Nullable<Rcpp::IntegerVector> cluster_start = R_NilValue,
+                    double cluster_e0 = 1.0){
   
 #ifdef _OPENMP
   omp_set_num_threads(num_threads);
@@ -152,6 +155,11 @@ Rcpp::List spiox_response(const arma::mat& Y,
     nmiss = iox_model.Y_na_indices.n_elem;
   }
   
+  // Outcome clusters sharing theta (cluster.cpp). Off when n_clusters is 0 or q: the original sampler runs untouched.
+  iox_model.clu_setup(n_clusters, cluster_start, cluster_e0, sample_Sigma);
+  arma::umat clusters;
+  if(iox_model.clu_on) clusters.zeros(q, mcmc);
+  
   // storage
   arma::cube Beta = arma::zeros(iox_model.p, q, mcmc);
   arma::cube Sigma = arma::zeros(q, q, mcmc);
@@ -177,6 +185,7 @@ Rcpp::List spiox_response(const arma::mat& Y,
     if(iox_model.Y_needs_filling){
       Y_missing_fill.col(m) = iox_model.Y(iox_model.Y_na_indices);
     }
+    if(iox_model.clu_on) clusters.col(m) = iox_model.clu_z + 1;
     
     bool print_condition = (print_every>0);
     if(print_condition){
@@ -193,7 +202,7 @@ Rcpp::List spiox_response(const arma::mat& Y,
     }
   }
 
-  return Rcpp::List::create(
+  Rcpp::List out = Rcpp::List::create(
     Rcpp::Named("Beta") = Beta,
     Rcpp::Named("Sigma") = Sigma,
     Rcpp::Named("Theta") = theta,
@@ -202,6 +211,8 @@ Rcpp::List spiox_response(const arma::mat& Y,
     Rcpp::Named("timings") = iox_model.timings,
     Rcpp::Named("dag_cache") = iox_model.daggps[0].dag_cache
   );
+  iox_model.clu_add_output(out, clusters);
+  return out;
   
 }
 
@@ -234,7 +245,10 @@ Rcpp::List spiox_latent(const arma::mat& Y,
                           int cg_preconditioner = 0,
                           bool joint_BW = true,
                           int cg_rebuild = 0,
-                          double cg_energy_tol = 0.15){
+                          double cg_energy_tol = 0.15,
+                          int n_clusters = 0,
+                          Rcpp::Nullable<Rcpp::IntegerVector> cluster_start = R_NilValue,
+                          double cluster_e0 = 1.0){
 
   // cg_preconditioner selector:
   //   0 = auto       (resolves to VADU)
@@ -323,12 +337,18 @@ Rcpp::List spiox_latent(const arma::mat& Y,
   }
   iox_model.cg_energy_tol = cg_energy_tol;
 
+  // Outcome clusters sharing theta (cluster.cpp). Off when n_clusters is 0 or q: the original sampler runs untouched.
+  if(n_clusters > 0 && n_clusters < (int) q && sampling != 1) Rcpp::stop("n_clusters < q requires the block sampler (sampling = 1).");
+  iox_model.clu_setup(n_clusters, cluster_start, cluster_e0, sample_Sigma);
+
   // storage
   arma::cube Beta = arma::zeros(iox_model.p, q, mcmc);
   arma::cube Sigma = arma::zeros(q, q, mcmc);
   arma::cube theta = arma::zeros(4, q, mcmc);
   arma::mat Ddiag = arma::zeros(q, mcmc);
   arma::cube W = arma::zeros(n, q, mcmc);
+  arma::umat clusters;
+  if(iox_model.clu_on) clusters.zeros(q, mcmc);
 
   // CG telemetry: per-iteration CG iteration count and an integer code
   // recording which preconditioner ran
@@ -362,6 +382,7 @@ Rcpp::List spiox_latent(const arma::mat& Y,
     }
     Beta.slice(m) = B_rep;
     W.slice(m) = W_rep;
+    if(iox_model.clu_on) clusters.col(m) = iox_model.clu_z + 1;
 
     cg_iters(m) = iox_model.last_cg_iter;
     cg_pcond(m) = iox_model.last_precond_used;
@@ -387,7 +408,7 @@ Rcpp::List spiox_latent(const arma::mat& Y,
     }
   }
 
-  return Rcpp::List::create(
+  Rcpp::List out = Rcpp::List::create(
     Rcpp::Named("Beta") = Beta,
     Rcpp::Named("Sigma") = Sigma,
     Rcpp::Named("Theta") = theta,
@@ -400,6 +421,8 @@ Rcpp::List spiox_latent(const arma::mat& Y,
     Rcpp::Named("markov_blanket") = iox_model.daggps[0].mblanket,
     Rcpp::Named("cache_map") = iox_model.daggps[0].cache_map
   );
+  iox_model.clu_add_output(out, clusters);
+  return out;
 }
 
 
@@ -517,7 +540,8 @@ Rcpp::List spiox_response_vi(const arma::mat& Y,
     Rcpp::Named("Beta") = Beta,
     Rcpp::Named("Beta_UQ") = Beta_UQ,
     Rcpp::Named("Sigma") = Sigma,
-    Rcpp::Named("Sigma_UQ") = iox_model.Sigma_UQ
+    Rcpp::Named("Sigma_UQ") = iox_model.Sigma_UQ,
+    Rcpp::Named("Sigma_df") = (double) iox_model.n + iox_model.sig_nu   // q(Sigma) = IW(Sigma_UQ, Sigma_df); n under the Jeffreys prior
   );
   
 }
@@ -820,6 +844,7 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
   Rcpp::List iw;
   arma::mat Sigma_UQ = iox_model.Sigma_UQ;
   arma::vec Ddiag_UQ = iox_model.Ddiag_UQ;
+  double Sigma_df = (double) iox_model.n + iox_model.sig_nu;   // mean-field q(Sigma) = IW(Sigma_UQ, n + q)
   if(iw_iter > 0){
     Rcpp::List iwf = latent_iwvi(iox_model, iw_iter, iw_lr, iw_lr_df, print_every, iw_pred_smp);
     if(iw_pred_smp > 0) Y_missing_samples = Rcpp::as<arma::mat>(iwf["Y_missing_samples"]);
@@ -829,6 +854,7 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
     W        = Rcpp::as<arma::mat>(iwf["W"]);
     Sigma    = Rcpp::as<arma::mat>(iwf["Sigma_mean"]);
     Sigma_UQ = Rcpp::as<arma::mat>(iwf["Psi"]);          // IW scale; df in iw$nu (mean-field: n + q)
+    Sigma_df = Rcpp::as<double>(iwf["nu"]);              // fitted IW df
     Ddiag    = Rcpp::as<arma::vec>(iwf["Ddiag_mean"]);   // q(tau2_j) = IG(iw$alpha_j, iw$beta_j)
     Ddiag_UQ = Rcpp::as<arma::vec>(iwf["Ddiag_UQ"]);     // rate = b0 + Ddiag_UQ/2 as in mean-field VI; shape in iw$alpha
     iw = Rcpp::List::create(
@@ -847,6 +873,7 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
     Rcpp::Named("Beta_UQ") = Beta_UQ,
     Rcpp::Named("Sigma") = Sigma,
     Rcpp::Named("Sigma_UQ") = Sigma_UQ,
+    Rcpp::Named("Sigma_df") = Sigma_df,
     Rcpp::Named("W") = W,
     Rcpp::Named("Ddiag") = Ddiag,
     Rcpp::Named("Ddiag_UQ") = Ddiag_UQ,

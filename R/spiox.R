@@ -24,6 +24,7 @@
 #'     }
 #'   \item \strong{Grid Detection & DAG Optimization:} The function automatically checks if `coords` fall on a regular grid (within a machine-precision tolerance). If true, it optimizes the Vecchia DAG construction.
 #'   \item \strong{Thread Management:} Safely sets BLAS threads to 1 when OpenMP multi-threading (`opts$num_threads`) is engaged to prevent explosive CPU contention.
+#'   \item \strong{Prior on Sigma:} `method = "response"` uses the Jeffreys prior \eqn{p(\Sigma) \propto |\Sigma|^{-(q+1)/2}} (posterior \eqn{IW(V^\top V, n)} given the whitened residuals \eqn{V}). Unlike \eqn{IW(I, q)}, it does not pull each variance toward zero more strongly as \eqn{q} grows, which had biased the variance, range and nugget of long-range outcomes and spoiled the coverage of `Sigma` when `Theta` is estimated. `method = "latent"` keeps \eqn{\Sigma \sim IW(I, q)}: there \eqn{\Sigma} is a latent variance component next to the nugget, and the Jeffreys prior would give an improper posterior.
 #' }
 #'
 #' @param Y Numeric matrix of responses with dimensions `n x q` (rows = locations, columns = outcomes). Can contain `NA` values (behavior depends on `method` and `fit`).
@@ -47,7 +48,7 @@
 #'     \item `matern`: integer (0 = squared exponential where `nu` acts as the exponent; 1 = Matern where `nu` is smoothness). Defaults to 1.
 #'     \item `nu`: numeric. Baseline smoothness parameter used for `"auto"` starting values. Defaults to 0.5.
 #'     \item `num_threads`: integer. Number of OpenMP threads to use. Automatically defaults to available cores via `RhpcBLASctl`.
-#'     \item `update_Theta`: integer vector of length 3 indicating which of (`phi`, `nu`, `alpha`) to update via MCMC (1 = update, 0 = fixed). Defaults to `c(0,0,0)` for latent, `c(1,0,1)` for response. \emph{Note: `alpha` is forced to 0 for `method="latent"`}.
+#'     \item `update_Theta`: integer vector of length 3 indicating which of (`phi`, `nu`, `alpha`) to update via MCMC (1 = update, 0 = fixed). Defaults to `c(0,0,0)` for latent, `c(1,0,1)` for response. \emph{Note: `alpha` is forced to 0 for `method="latent"`}. With `c(0,0,1)` (response MCMC) the alpha moves reuse factorisations of the fixed parent correlations, cached once per distinct (`phi`, `nu`), so no Vecchia factor is rebuilt; this holds with or without `n_clusters` (ignored here, since nothing is shared). The output then includes `alpha_counts` (proposals, acceptances per outcome). This needs distinct coordinates; otherwise the standard updates run.
 #'     \item `tol`: numeric. Convergence tolerance for Variational Inference. Defaults to `1e-2`.
 #'     \item `vi_pred_smp`: integer. Number of predictive samples to draw when using VI. Defaults to 0.
 #'     \item `iwvi_iter`: integer. Number of IW-VI iterations when `fit = "iwvi"`. Defaults to 600.
@@ -87,6 +88,7 @@
 #' @return A comprehensively formatted list containing:
 #' \itemize{
 #'   \item \strong{Model Parameters}: Fitted matrices/arrays for `Theta`, `Beta`, `Sigma`. 
+#'   \item \strong{VI posterior for Sigma}: If `fit="vi"` or `fit="iwvi"`, `Sigma_UQ` and `Sigma_df` give \eqn{q(\Sigma) = IW(}`Sigma_UQ`, `Sigma_df`\eqn{)}, with mean `Sigma = Sigma_UQ / (Sigma_df - q - 1)`. Draw from it with `apply(rWishart(N, Sigma_df, solve(Sigma_UQ)), 3, solve)`. `Sigma_df` is `n` for `method="response"` (Jeffreys prior), `n + q` for `method="latent", fit="vi"`, and the fitted df for `fit="iwvi"` (also in `iw$nu`).
 #'   \item \strong{Latent States}: If `method="latent"`, includes `W` (reordered to match the original input `Y` coordinates) and `Ddiag`.
 #'   \item \strong{Imputed Data}: If `method="response"`, `fit="mcmc"`, and `Y` contained `NA`s, returns `Y_missing_indices`, `Y_missing_col`, and `Y_missing_samples` mapped back to the original spatial ordering.
 #'   \item \strong{Metadata}: `call`, `method`, `fit`, `gridded` (boolean indicating if a regular grid was detected), `dag_opts`, `dag_info`, and original `coords`.
@@ -176,8 +178,10 @@ spiox <- function(Y, X, coords, m = 15,
     
     nx <- length(x)
     ny <- length(y)
-    
-    (nrow(unique(xy)) == nx * ny) && ok_step(dx) && ok_step(dy)
+
+    # spacing first: scattered locations fail it, so unique() and nx * ny (which can exceed the integer
+    # range, e.g. nx = ny = n > 46340) are only evaluated for candidate grids
+    ok_step(dx) && ok_step(dy) && (nrow(unique(xy)) == as.numeric(nx) * ny)
   }
   
   gridded <- is_gridded(coords)
@@ -221,9 +225,19 @@ spiox <- function(Y, X, coords, m = 15,
     # NOTE: "vadu" always rebuilds regardless (its factor is a trivially cheap
     # dscale recompute).
     cg_rebuild = "always",
-    cg_energy_tol = 0.15
+    cg_energy_tol = 0.15,
+    # MCMC only (latent and response). n_clusters = J < q: outcomes form J clusters sharing theta (one Vecchia
+    # factor per cluster); labels and theta_c are sampled. NULL (or q) keeps one theta per outcome.
+    # Response model with alpha sampled (update_Theta[3] = 1): alpha stays per outcome and only phi (and nu) are
+    # shared; needs distinct coordinates. Output then includes cluster_alpha_counts. If alpha is the only sampled
+    # element there is nothing to share and n_clusters is ignored (see update_Theta = c(0,0,1)).
+    n_clusters = NULL,
+    cluster_start = NULL,   # optional initial labels in 1..n_clusters (default: k-means on the starting theta)
+    cluster_e0 = 1          # cluster weights ~ Dirichlet(cluster_e0 / n_clusters)
   )
   opts <- modifyList(opts_defaults, if (is.null(opts)) list() else opts)
+  if (!is.null(opts$n_clusters) && opts$n_clusters < q && fit != "mcmc")
+    stop("opts$n_clusters < q is only available for fit = 'mcmc'.")
   opts$vi_pred_smp <- as.integer(opts$vi_pred_smp)
   opts$iwvi_iter <- as.integer(opts$iwvi_iter)
   if (fit == "iwvi" && opts$iwvi_iter < 1L) stop("opts$iwvi_iter must be >= 1 for fit = 'iwvi'.")
@@ -429,7 +443,10 @@ spiox <- function(Y, X, coords, m = 15,
       sample_Beta  = debug$sample_Beta, 
       sample_Sigma = debug$sample_Sigma,
       update_Theta = update_Theta_full,
-      num_threads  = as.integer(opts$num_threads)
+      num_threads  = as.integer(opts$num_threads),
+      n_clusters   = as.integer(if (is.null(opts$n_clusters)) 0L else opts$n_clusters),
+      cluster_start = if (is.null(opts$cluster_start)) NULL else as.integer(opts$cluster_start),
+      cluster_e0   = as.numeric(opts$cluster_e0)
     ),
     
     "latent:mcmc" = spiox_latent(
@@ -451,7 +468,10 @@ spiox <- function(Y, X, coords, m = 15,
       cg_preconditioner = opts$cg_preconditioner_int,
       joint_BW          = isTRUE(opts$joint_BW),
       cg_rebuild        = opts$cg_rebuild_int,
-      cg_energy_tol     = as.numeric(opts$cg_energy_tol)
+      cg_energy_tol     = as.numeric(opts$cg_energy_tol),
+      n_clusters        = as.integer(if (is.null(opts$n_clusters)) 0L else opts$n_clusters),
+      cluster_start     = if (is.null(opts$cluster_start)) NULL else as.integer(opts$cluster_start),
+      cluster_e0        = as.numeric(opts$cluster_e0)
     ),
 
     "response:vi" = spiox_response_vi(
