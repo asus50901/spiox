@@ -66,25 +66,25 @@ arma::uvec clu_kmeans(const arma::mat& F, int J){
   }
   return z;
 }
-
-double logdet_spd(const arma::mat& A){
-  arma::mat L;
-  if(!arma::chol(L, arma::symmatu(A), "lower")) return arma::datum::nan;
-  return 2.0 * arma::accu(arma::log(L.diag()));
-}
-
-// equal spatial parameters (phi, sigmasq, nu): rows 0-2 of a theta column
-bool same_spatial(const arma::vec& a, const arma::vec& b){
-  return a(0) == b(0) && a(1) == b(1) && a(2) == b(2);
-}
-
-// categorical draw from unnormalised log weights
-arma::uword draw_categorical(const arma::vec& lp){
-  arma::vec w = arma::exp(lp - lp.max());
-  double u = R::unif_rand() * arma::accu(w), cs = 0.0;
-  for(arma::uword c = 0; c < w.n_elem; c++){ cs += w(c); if(u <= cs) return c; }
-  return w.n_elem - 1;
-}
+  
+  double logdet_spd(const arma::mat& A){
+    arma::mat L;
+    if(!arma::chol(L, arma::symmatu(A), "lower")) return arma::datum::nan;
+    return 2.0 * arma::accu(arma::log(L.diag()));
+  }
+  
+  // equal spatial parameters (phi, sigmasq, nu): rows 0-2 of a theta column
+  bool same_spatial(const arma::vec& a, const arma::vec& b){
+    return a(0) == b(0) && a(1) == b(1) && a(2) == b(2);
+  }
+  
+  // categorical draw from unnormalised log weights
+  arma::uword draw_categorical(const arma::vec& lp){
+    arma::vec w = arma::exp(lp - lp.max());
+    double u = R::unif_rand() * arma::accu(w), cs = 0.0;
+    for(arma::uword c = 0; c < w.n_elem; c++){ cs += w(c); if(u <= cs) return c; }
+    return w.n_elem - 1;
+  }
 }
 
 void SpIOX::clu_sync_theta(){
@@ -145,7 +145,7 @@ void SpIOX::clu_init(int J, const arma::uvec& z_start, double e0){
     clu_bounds = c_theta_unif_bounds.rows(keep);
   }
   const int P = clu_elem.n_elem;
-
+  
   if(J == (int) q){                          // not used by the drivers (J = q runs the original sampler)
     clu_z = arma::regspace<arma::uvec>(0, q - 1);
     clu_theta = theta;
@@ -182,12 +182,12 @@ void SpIOX::clu_init(int J, const arma::uvec& z_start, double e0){
     for(int c = 0; c < J; c++) clu_adapt.push_back(RAMAdapt(P, sd0, 0.24));
   }
   clu_counts = arma::zeros<arma::umat>(J, 2);
-
+  
   if(clu_alpha_sep){                         // P > 0 here: alpha alone runs clu_alpha_only (see clu_setup)
     clu_sep_start(true);
     return;
   }
-
+  
   // factors: copies of a member's DagGP, rebuilt only where theta_c differs from that member's theta
   clu_dg.resize(J);
   for(int c = 0; c < J; c++){
@@ -311,7 +311,7 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
   arma::mat G = V.t() * V;
   G.diag() += 1.0;
   double ldG = logdet_spd(G);
-
+  
   // block regression of H_c Y_M on Z = [H_c X, V_-M] (response model, B_M integrated out); see the header
   struct RegBlock { arma::mat Mn, Lc, Bn; double lp; bool ok; };
   auto reg_block = [&](const DagGP& dg, const arma::uvec& mem, const arma::uvec& oth) -> RegBlock {
@@ -333,7 +333,7 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
     r.ok = std::isfinite(r.lp);
     return r;
   };
-
+  
   // ---- theta_c | z, D (and B_M in the response model with sample_beta)
   if(update_theta && P > 0){
     for(int c = 0; c < J; c++){
@@ -349,7 +349,7 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
       th_alt(clu_elem) = alt;
       bool ok = th_alt.is_finite();
       if(ok){ try { clu_dg_alt[c].update_theta(th_alt); } catch (...) { ok = false; } }
-
+      
       if(use_X){
         // response model, B sampled: B_M integrated out of the theta_c step, then drawn from p(B_M | theta, z, B_-M, Y)
         arma::uvec oth = arma::regspace<arma::uvec>(0, q - 1);
@@ -383,7 +383,7 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
         if(theta_adapt_active) ram.adapt(zz, ok ? std::exp(logaccept) : 0.0, (int) clu_counts(c, 0));
         continue;
       }
-
+      
       double logaccept = -arma::datum::inf, ldG_alt = 0.0;
       arma::mat V_alt, G_alt;
       if(ok){
@@ -397,10 +397,10 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
         ldG_alt = logdet_spd(G_alt);
         const double m = (double) mem.n_elem;
         logaccept = m * 0.5 * clu_dg_alt[c].precision_logdeterminant - a_n * ldG_alt
-                  - (m * 0.5 * clu_dg[c].precision_logdeterminant - a_n * ldG)
-                  + calc_jacobian(alt, cur, clu_bounds);
-        if(sigmasq_sampling) logaccept += invgamma_logdens(th_alt(1), 2, 1) - invgamma_logdens(clu_theta(1, c), 2, 1);
-        if(!std::isfinite(logaccept)) ok = false;
+        - (m * 0.5 * clu_dg[c].precision_logdeterminant - a_n * ldG)
+          + calc_jacobian(alt, cur, clu_bounds);
+          if(sigmasq_sampling) logaccept += invgamma_logdens(th_alt(1), 2, 1) - invgamma_logdens(clu_theta(1, c), 2, 1);
+          if(!std::isfinite(logaccept)) ok = false;
       }
       if(ok && do_I_accept(logaccept)){
         clu_theta.col(c) = th_alt;
@@ -414,7 +414,7 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
       if(theta_adapt_active) ram.adapt(zz, ok ? std::exp(logaccept) : 0.0, (int) clu_counts(c, 0));
     }
   }
-
+  
   // ---- z | theta, D: Gibbs over the existing factors
   if(clu_sample_labels){
     if(use_X && update_theta && P > 0){       // B_M draws changed V
@@ -462,7 +462,7 @@ arma::uvec SpIOX::clu_step(int it, bool update_theta, bool sample_beta){
       }
     }
   }
-
+  
   clu_sync_theta();
   arma::uvec ch = arma::find(changed);
 #ifdef _OPENMP
@@ -502,7 +502,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
     G.col(j) = g;
     G.row(j) = g.t();
   };
-
+  
   // ---- theta_c | z, alpha, B
   if(update_theta && P > 0){
     for(int c = 0; c < J; c++){
@@ -536,7 +536,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
         for(int r = 0; r < m; r++) G_alt(mem(r), mem(r)) += 1.0;
         ldG_alt = logdet_spd(G_alt);
         logaccept = 0.5 * arma::accu(ld_alt) - a_n * ldG_alt - (0.5 * arma::accu(ld(mem)) - a_n * ldG)
-                  + calc_jacobian(alt, cur, clu_bounds);
+          + calc_jacobian(alt, cur, clu_bounds);
         if(sigmasq_sampling) logaccept += invgamma_logdens(th_alt(1), 2, 1) - invgamma_logdens(clu_theta(1, c), 2, 1);
         if(!std::isfinite(logaccept)) ok = false;
       }
@@ -553,7 +553,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
       if(theta_adapt_active) ram.adapt(zz, ok ? std::exp(logaccept) : 0.0, (int) clu_counts(c, 0));
     }
   }
-
+  
   // ---- alpha_j | theta, z, B_-j (beta_j integrated out and then drawn when B is sampled)
   if(update_theta){
     // A_j = [y_j, X] (B sampled) or y_j - X b_j; H_j A_j at the current alpha_j (slice 2j) and the proposal (2j + 1)
@@ -585,7 +585,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
       alpha_cache_apply(clu_ac[clu_acid(c)], dg0, jobs, nth);
       for(size_t t = 0; t < who.size(); t++){ ld_cur(who[t]) = jobs[2 * t].ld; ld_alt(who[t]) = jobs[2 * t + 1].ld; }
     }
-
+    
     // regression of Yt = H_j t_j on Z = [H_j X, V_-j] (see upd_theta_collapsed), Z^T Z from G
     struct Reg { arma::vec mn; arma::mat Lc; double an, bn, lp; bool ok; };
     auto reg = [&](const arma::mat& H, double ldj, unsigned int j) -> Reg {
@@ -615,7 +615,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
       r.ok = std::isfinite(r.lp);
       return r;
     };
-
+    
     for(unsigned int j = 0; j < q; j++){
       RAMAdapt& ram = clu_alpha_adapt[j];
       const Reg rc = reg(HA.slice(2 * j), ld_cur(j), j);
@@ -650,7 +650,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
       if(theta_adapt_active) ram.adapt(arma::vec(zz.col(j)), ok ? std::exp(logaccept) : 0.0, (int) clu_alpha_counts(j, 0));
     }
   }
-
+  
   // ---- z | theta, alpha, D: Gibbs over the existing clusters
   if(clu_sample_labels){
     std::vector<arma::mat> Vc(J, arma::mat(n, q));
@@ -697,7 +697,7 @@ arma::uvec SpIOX::clu_step_sep(int it, bool update_theta, bool sample_beta){
       }
     }
   }
-
+  
   clu_sync_theta();
   // rebuild the changed factors from their cluster caches
   for(int c = 0; c < J; c++){
