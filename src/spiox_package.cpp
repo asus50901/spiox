@@ -80,7 +80,7 @@ arma::mat spiox_simulate(const arma::mat& coords,
     DagGP daggp(coords, Theta.col(j), custom_dag, 0, covariance_matern, num_threads);
     
     W.col(j) = daggp.H_solve_A(V.col(j));
-    W.col(j) -= arma::mean(W.col(j));
+    //W.col(j) -= arma::mean(W.col(j));
   }
   
   return(W);
