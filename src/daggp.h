@@ -46,22 +46,29 @@ public:
   arma::vec sqrtR;
   arma::field<arma::vec> h;
 
-  // Eigen mirror of H (and its transpose) for the four hot-path operators
-  // H_times_A / Ht_times_A / H_solve_A / Ht_solve_A.  Column-major sparse so
-  // the triangular solves (forward on Lower H, back on Upper H^T) take the
-  // column-traversal path Eigen specialises for.  Rebuilt at the end of
-  // every compute_comps() — cost is O(nnz), amortised against the Vecchia
-  // factorisation that just ran in the same call.
+  // Eigen CSC mirror of H (lower triangular).  No longer used by the four
+  // operators; kept for the sparse column inner products in SpIOX's blanket
+  // cache (dot_cols).  Its sparsity is fixed by the DAG, so it is assembled
+  // once and afterwards only its values are refreshed (in parallel).
   Eigen::SparseMatrix<double> H_eigen;    // n x n, lower triangular
-  Eigen::SparseMatrix<double> Ht_eigen;   // n x n, upper triangular (= H_eigen^T)
-  void build_H_eigen();
+
+  // CSR copy of H used by H_times_A / Ht_times_A / H_solve_A / Ht_solve_A.
+  // Row i: parents in ascending column order at csr_ci / csr_v[csr_rp[i] ..
+  // csr_rp[i+1]), diagonal h_ii in csr_hd[i].  The kernels perform the same
+  // floating-point operations in the same order as Eigen's CSC solves and
+  // products, so results are bitwise identical to the former Eigen path.
+  // csr_src: position within hrows(i) of each sorted parent; csc_pos: slot in
+  // H_eigen.valuePtr() of each CSR parent entry, then of each diagonal.
+  std::vector<int> csr_rp, csr_ci, csr_src, csc_pos;
+  std::vector<double> csr_v, csr_hd;
+  // Refresh CSR + H_eigen values from hrows (structure built on first call).
+  void build_operators();
 
   void compute_comps();
 
-  // Operator-style: all four dispatch to the Eigen mirror built at the end
-  // of compute_comps().  The use_spmat parameter is retained for ABI
-  // compatibility with existing call sites but is ignored — the Eigen path
-  // is always taken.
+  // Operator-style: all four use the CSR copy built at the end of
+  // compute_comps().  The use_spmat parameter is retained for ABI
+  // compatibility with existing call sites but is ignored.
   arma::mat H_times_A(const arma::mat& A, bool use_spmat=false) const;
   arma::mat Ht_times_A(const arma::mat& A, bool use_spmat=false) const;
   arma::mat H_solve_A(const arma::mat& A, bool use_spmat=false) const;

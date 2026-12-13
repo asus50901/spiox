@@ -329,37 +329,71 @@ void DagGP::compute_comps(){
 
   precision_logdeterminant = 2 * arma::accu(logdetvec);
 
-  // Build the Eigen mirror of H once the row-wise representation is final.
-  // All four operators below dispatch to this; the arma row-wise rep stays
-  // around for make_H() / H_col_squared_norms() and is also the source of
-  // truth here.
-  build_H_eigen();
+  // Refresh the CSR copy used by the four operators below (and the values of
+  // the Eigen CSC mirror kept for SpIOX's blanket cache) from the row-wise rep.
+  build_operators();
 }
 
-void DagGP::build_H_eigen() {
-  // Assemble H_eigen (col-major, lower triangular) from the row-wise rep
-  // (ax / hrows / sqrtR).  Triplets are (row, col, value); setFromTriplets
-  // sorts and packs them into CSC.  Cost ~ O(nnz log nnz) — negligible
-  // against the surrounding Vecchia factorisation.
-  std::vector<Eigen::Triplet<double>> trips;
-  arma::uword nnz_guess = nr;
-  for (int i = 0; i < nr; ++i) nnz_guess += ax(i).n_elem;
-  trips.reserve(nnz_guess);
-  for (int i = 0; i < nr; ++i) {
-    const arma::vec&  vals = hrows(i);
-    const arma::uvec& cols = ax(i);
-    for (arma::uword idx = 0; idx < vals.n_elem; ++idx) {
-      trips.emplace_back((int)i, (int)cols(idx), vals(idx));
+void DagGP::build_operators() {
+  // Structure, fixed by the DAG, so built on the first call only.  CSR rows
+  // hold the parents in ascending column order with the diagonal kept apart:
+  // that is the order in which Eigen's CSC kernels accumulate, so the
+  // operators reproduce the former Eigen results bit for bit.  H_eigen's CSC
+  // pattern is assembled once with setFromTriplets; csc_pos records where each
+  // CSR entry lives in it.
+  if ((int) csr_rp.size() != nr + 1) {
+    csr_rp.assign(nr + 1, 0);
+    for (int i = 0; i < nr; ++i) csr_rp[i + 1] = csr_rp[i] + (int) ax(i).n_elem - 1;
+    const int np = csr_rp[nr];
+    csr_ci.resize(np); csr_src.resize(np); csr_v.resize(np); csr_hd.resize(nr);
+    std::vector<Eigen::Triplet<double>> trips;
+    trips.reserve((size_t) np + nr);
+    std::vector<std::pair<int, int>> pr;
+    for (int i = 0; i < nr; ++i) {
+      const arma::uvec& cols = ax(i);
+      pr.clear();
+      for (arma::uword t = 1; t < cols.n_elem; ++t) pr.emplace_back((int) cols(t), (int) t);
+      std::sort(pr.begin(), pr.end());
+      for (size_t k = 0; k < pr.size(); ++k) {
+        csr_ci[csr_rp[i] + k]  = pr[k].first;
+        csr_src[csr_rp[i] + k] = pr[k].second;
+      }
+      for (arma::uword t = 0; t < cols.n_elem; ++t) trips.emplace_back(i, (int) cols(t), 0.0);
+    }
+    H_eigen.resize(nr, nr);
+    H_eigen.setFromTriplets(trips.begin(), trips.end());
+    H_eigen.makeCompressed();
+    const int* outer = H_eigen.outerIndexPtr();
+    const int* inner = H_eigen.innerIndexPtr();
+    auto slot = [&](int row, int col) {
+      const int* b = inner + outer[col];
+      const int* e = inner + outer[col + 1];
+      const int* p = std::lower_bound(b, e, row);
+      if (p == e || *p != row) Rcpp::stop("DagGP::build_operators: entry missing from CSC pattern");
+      return (int) (p - inner);
+    };
+    csc_pos.resize((size_t) np + nr);
+    for (int i = 0; i < nr; ++i) {
+      for (int t = csr_rp[i]; t < csr_rp[i + 1]; ++t) csc_pos[t] = slot(i, csr_ci[t]);
+      csc_pos[np + i] = slot(i, i);
     }
   }
-  H_eigen.resize(nr, nr);
-  H_eigen.setFromTriplets(trips.begin(), trips.end());
-  H_eigen.makeCompressed();
-  // Explicit upper-triangular transpose for the H^T paths.  Eigen could
-  // form .transpose() lazily, but materialising once gives the back-solve
-  // a native column-major Upper view with no per-call wrapper overhead.
-  Ht_eigen = H_eigen.transpose();
-  Ht_eigen.makeCompressed();
+  // Values, every call, in parallel over rows.
+  const int np = csr_rp[nr];
+  double* hv = H_eigen.valuePtr();
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(n_threads)
+#endif
+  for (int i = 0; i < nr; ++i) {
+    const arma::vec& vals = hrows(i);
+    csr_hd[i] = vals(0);
+    hv[csc_pos[np + i]] = vals(0);
+    for (int t = csr_rp[i]; t < csr_rp[i + 1]; ++t) {
+      const double v = vals(csr_src[t]);
+      csr_v[t] = v;
+      hv[csc_pos[t]] = v;
+    }
+  }
 }
 
 
@@ -459,46 +493,115 @@ void DagGP::build_mblanket_from_dag() {
 }
 
 // ---------------------------------------------------------------------------
-// The four sparse operators.  All dispatch to the Eigen mirror H_eigen
-// (col-major lower triangular) and Ht_eigen (col-major upper triangular,
-// stored as the explicit transpose).  Inputs/outputs are arma::mat with
-// column-major contiguous storage; we wrap them in zero-copy Eigen::Map
-// views.  Eigen expression templates handle SIMD and unrolling, and the
-// triangular solves dispatch to its column-walking sparse forward/back
-// substitution — typically several times faster than the row-wise hand-rolled
-// loop on realistic Vecchia DAGs.
+// The four sparse operators, on the CSR copy of H (see build_operators).
+// The forward solve and H x gather from parents; the H^T solve and H^T x
+// scatter into parents, reading the same rows.  Same floating-point
+// operations in the same order as Eigen's CSC kernels (division by h_ii,
+// parents ascending), so results are bitwise identical to the Eigen path,
+// with one copy of H instead of H + H^T and no per-column diagonal search.
 
 arma::mat DagGP::H_solve_A(const arma::mat& A, bool /*use_spmat*/) const {
   arma::mat Y = A;
   if (Y.n_rows == 0u || Y.n_cols == 0u) return Y;
-  Eigen::Map<Eigen::MatrixXd> Ye(Y.memptr(), Y.n_rows, Y.n_cols);
-  H_eigen.triangularView<Eigen::Lower>().solveInPlace(Ye);
+  const int* rp = csr_rp.data(); const int* ci = csr_ci.data();
+  const double* v = csr_v.data(); const double* hd = csr_hd.data();
+  for (arma::uword c = 0; c < Y.n_cols; ++c) {
+    double* x = Y.colptr(c);
+    int i0 = 0;
+    while (i0 < nr && x[i0] == 0.0) ++i0;     // leading zeros of b stay zero (sparse right-hand sides)
+    for (int i = i0; i < nr; ++i) {
+      double s = x[i];
+      for (int t = rp[i]; t < rp[i + 1]; ++t) s -= x[ci[t]] * v[t];
+      x[i] = s / hd[i];
+    }
+  }
   return Y;
 }
 
 arma::mat DagGP::Ht_solve_A(const arma::mat& A, bool /*use_spmat*/) const {
   arma::mat Y = A;
   if (Y.n_rows == 0u || Y.n_cols == 0u) return Y;
-  Eigen::Map<Eigen::MatrixXd> Ye(Y.memptr(), Y.n_rows, Y.n_cols);
-  Ht_eigen.triangularView<Eigen::Upper>().solveInPlace(Ye);
+  const int* rp = csr_rp.data(); const int* ci = csr_ci.data();
+  const double* v = csr_v.data(); const double* hd = csr_hd.data();
+  for (arma::uword c = 0; c < Y.n_cols; ++c) {
+    double* x = Y.colptr(c);
+    int i1 = nr - 1;
+    while (i1 >= 0 && x[i1] == 0.0) --i1;     // trailing zeros of b stay zero
+    for (int i = i1; i >= 0; --i) {
+      const double xi = x[i] / hd[i];
+      x[i] = xi;
+      for (int t = rp[i]; t < rp[i + 1]; ++t) x[ci[t]] -= xi * v[t];
+    }
+  }
   return Y;
+}
+
+// Products run row-parallel only when called from serial code.  Inside the
+// per-outcome parallel loops nested regions are inactive (max-active-levels 1),
+// and enabling nesting there was measured slower (team start-up + oversubscription).
+static inline bool dg_rowpar(int n_threads) {
+#ifdef _OPENMP
+  return n_threads > 1 && !omp_in_parallel();
+#else
+  (void) n_threads; return false;
+#endif
 }
 
 arma::mat DagGP::H_times_A(const arma::mat& A, bool /*use_spmat*/) const {
   arma::mat result(nr, A.n_cols);
   if (A.n_cols == 0u) return result;
-  Eigen::Map<const Eigen::MatrixXd> Ae(A.memptr(), A.n_rows, A.n_cols);
-  Eigen::Map<Eigen::MatrixXd>       Re(result.memptr(), nr, A.n_cols);
-  Re.noalias() = H_eigen * Ae;
+  const int* rp = csr_rp.data(); const int* ci = csr_ci.data();
+  const double* v = csr_v.data(); const double* hd = csr_hd.data();
+  const bool par = dg_rowpar(n_threads);
+  for (arma::uword c = 0; c < A.n_cols; ++c) {
+    const double* x = A.colptr(c);
+    double* y = result.colptr(c);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(n_threads) if(par)
+#endif
+    for (int i = 0; i < nr; ++i) {
+      double s = 0.0;
+      for (int t = rp[i]; t < rp[i + 1]; ++t) s += v[t] * x[ci[t]];
+      y[i] = s + hd[i] * x[i];
+    }
+  }
   return result;
 }
 
 arma::mat DagGP::Ht_times_A(const arma::mat& A, bool /*use_spmat*/) const {
-  arma::mat result(nr, A.n_cols);
+  arma::mat result(nr, A.n_cols, arma::fill::zeros);
   if (A.n_cols == 0u) return result;
-  Eigen::Map<const Eigen::MatrixXd> Ae(A.memptr(), A.n_rows, A.n_cols);
-  Eigen::Map<Eigen::MatrixXd>       Re(result.memptr(), nr, A.n_cols);
-  Re.noalias() = Ht_eigen * Ae;
+  if (dg_rowpar(n_threads)) {
+    // Row-parallel gather over the columns of H (the CSC mirror): y_j = sum_i h_ij x_i
+    // with rows ascending (diagonal first) -- the same accumulation order as the
+    // scatter below, so the result is bitwise identical.
+    const int* op = H_eigen.outerIndexPtr(); const int* in = H_eigen.innerIndexPtr();
+    const double* hv = H_eigen.valuePtr();
+    for (arma::uword c = 0; c < A.n_cols; ++c) {
+      const double* x = A.colptr(c);
+      double* y = result.colptr(c);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(n_threads)
+#endif
+      for (int j = 0; j < nr; ++j) {
+        double s = 0.0;
+        for (int t = op[j]; t < op[j + 1]; ++t) s += hv[t] * x[in[t]];
+        y[j] = s;
+      }
+    }
+    return result;
+  }
+  const int* rp = csr_rp.data(); const int* ci = csr_ci.data();
+  const double* v = csr_v.data(); const double* hd = csr_hd.data();
+  for (arma::uword c = 0; c < A.n_cols; ++c) {
+    const double* x = A.colptr(c);
+    double* y = result.colptr(c);
+    for (int i = 0; i < nr; ++i) {
+      const double xi = x[i];
+      for (int t = rp[i]; t < rp[i + 1]; ++t) y[ci[t]] += v[t] * xi;
+      y[i] += hd[i] * xi;
+    }
+  }
   return result;
 }
 
