@@ -2,7 +2,44 @@
 #include "interrupt.h"
 #include <RcppArmadillo.h>
 #include <chrono>
+#include <sstream>
+#include <iomanip>
 using namespace Rcpp;
+
+// One-line progress/ETA suffix for the MCMC iteration print.  `done` = iterations
+// completed, `total` = planned count.  ETA extrapolates the average per-iteration
+// wall time over the remaining iterations (minutes).  `last_print` is updated in
+// place, so "since last print" measures the gap between successive prints (seconds).
+static std::string mcmc_eta_str(std::chrono::steady_clock::time_point t0,
+                                std::chrono::steady_clock::time_point& last_print,
+                                unsigned int done, unsigned int total){
+  auto now = std::chrono::steady_clock::now();
+  double elapsed_s    = std::chrono::duration<double>(now - t0).count();
+  double since_last_s = std::chrono::duration<double>(now - last_print).count();
+  last_print = now;
+  double eta_min = (done > 0)
+      ? (elapsed_s / (double)done) * (double)(total - done) / 60.0
+      : 0.0;
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(1)
+     << "[elapsed " << elapsed_s << "s | +" << since_last_s
+     << "s | ETA " << eta_min << " min]";
+  return os.str();
+}
+
+// Progress suffix for the VI fit.  Like mcmc_eta_str but WITHOUT an ETA: VI runs
+// to convergence, so the total iteration count is not known in advance.
+static std::string vi_progress_str(std::chrono::steady_clock::time_point t0,
+                                   std::chrono::steady_clock::time_point& last_print){
+  auto now = std::chrono::steady_clock::now();
+  double elapsed_s    = std::chrono::duration<double>(now - t0).count();
+  double since_last_s = std::chrono::duration<double>(now - last_print).count();
+  last_print = now;
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(1)
+     << "[elapsed " << elapsed_s << "s | +" << since_last_s << "s]";
+  return os.str();
+}
 
 //[[Rcpp::export]]
 arma::field<arma::sp_mat> spiox_H_list(const arma::mat& coords,
@@ -127,9 +164,11 @@ Rcpp::List spiox_response(const arma::mat& Y,
     Rcpp::Rcout << "Starting MCMC" << endl;
   }
   bool theta_needs_updating = arma::any(update_Theta == 1);
-  
+  auto mcmc_t0 = std::chrono::steady_clock::now();
+  auto mcmc_last_print = mcmc_t0;
+
   for(unsigned int m=0; m<mcmc; m++){
-    
+
     iox_model.response_gibbs(m, sample_precision, sample_Beta, theta_needs_updating);
 
     Beta.slice(m) = iox_model.B;
@@ -144,7 +183,8 @@ Rcpp::List spiox_response(const arma::mat& Y,
       print_condition = print_condition & (!(m % print_every));
     };
     if(print_condition){
-      Rcpp::Rcout << "Iteration: " <<  m+1 << " of " << mcmc << endl;
+      Rcpp::Rcout << "Iteration: " <<  m+1 << " of " << mcmc << "  "
+                  << mcmc_eta_str(mcmc_t0, mcmc_last_print, m+1, mcmc) << endl;
     }
     
     bool interrupted = checkInterrupt();
@@ -191,16 +231,28 @@ Rcpp::List spiox_latent(const arma::mat& Y,
                           const arma::uvec& update_Theta = arma::ones<arma::uvec>(4),
                           int num_threads = 1,
                           int sampling=2,
-                          int cg_preconditioner = 0){
+                          int cg_preconditioner = 0,
+                          bool joint_BW = true,
+                          int cg_rebuild = 0){
 
   // cg_preconditioner selector:
-  //   0 = auto       (sampling=1: 2-way probe POSTERIOR vs JACOBI; sampling=3: POSTERIOR)
+  //   0 = auto       (resolves to VADU)
   //   1 = JACOBI     (sampling=1: diag of joint precision; sampling=3: diag of A_j)
-  //   2 = POSTERIOR  (sampling=1: block-diag PC with Σ-mixed VAPREC W half;
-  //                   sampling=3: per-outcome H_A,jᵀ H_A,j apply — Vecchia
-  //                   approximation of each conditional precision A_j)
-  if(cg_preconditioner < 0 || cg_preconditioner > 2){
-    Rcpp::stop("cg_preconditioner must be in {0,1,2} (auto/jacobi/posterior).");
+  //   2 = VADU       (sampling=1: Vecchia-approx-with-diagonal-update PC on the joint
+  //                   precision system, Kündig & Sigrist; sampling=3: per-outcome VADU
+  //                   apply of each conditional precision A_j)
+  //   3 = POSTCOV (sampling=1: MULTIVARIATE — one block-Vecchia factor of the JOINT
+  //                   posterior covariance, q×q blocks coupling all outcomes per
+  //                   location via R_i = Λ_iΣΛ_i shrunk by the local datum; no R_corr
+  //                   mix.  sampling=3 falls back to VADU [operator is per-outcome].)
+  if(cg_preconditioner < 0 || cg_preconditioner > 3){
+    Rcpp::stop("cg_preconditioner must be in {0,1,2,3} (auto/jacobi/vadu/postcov).");
+  }
+  // cg_preconditioner only drives the CG-based latent samplers (sampling=1, 3).
+  // sampling=2 (single-site Gibbs) has no CG solve, so the choice is accepted but
+  // ignored (the R wrapper messages the user about this); other samplings reject.
+  if(cg_preconditioner > 0 && !(sampling == 1 || sampling == 2 || sampling == 3)){
+    Rcpp::stop("cg_preconditioner selection requires sampling=1, 2, or 3.");
   }
 
   if(sampling==0){
@@ -250,14 +302,21 @@ Rcpp::List spiox_latent(const arma::mat& Y,
                   num_threads,
                   0);                 // vi_min_iter
 
-  // Override the default adaptive-probe choice if the caller requested a fixed
-  // preconditioner.  PROBE = 0 (the default) runs the auto-pick logic in the
-  // sampling=1 path; sampling=3 falls back to POSTERIOR on PROBE.  Both the
-  // joint BW block sampler (sampling=1) and the per-outcome sequential
-  // sampler (sampling=3) honour JACOBI / POSTERIOR.
+  // Override the default AUTO choice if the caller requested a fixed preconditioner.
+  // 0 = AUTO (resolves to VADU); a nonzero cg_preconditioner pins a fixed PC, honoured
+  // directly by both the sampling=1 and sampling=3 samplers.
   if((sampling == 1 || sampling == 3) && cg_preconditioner > 0){
     iox_model.precond_choice = static_cast<SpIOX::PrecondChoice>(cg_preconditioner);
   }
+  // joint_BW only governs the block latent sampler (sampling == 1); other
+  // samplers ignore it.  false => blocked B|W, W|B route with ASIS refresh.
+  iox_model.joint_BW = joint_BW;
+  // Preconditioner rebuild cadence: 0 = auto (always for VADU/POSTCOV), 1 = always
+  // (every sweep), 2 = once (frozen).
+  if(cg_rebuild < 0 || cg_rebuild > 2){
+    Rcpp::stop("cg_rebuild must be in {0,1,2} (auto/always/once).");
+  }
+  iox_model.cg_rebuild = cg_rebuild;
 
   // storage
   arma::cube Beta = arma::zeros(iox_model.p, q, mcmc);
@@ -267,7 +326,8 @@ Rcpp::List spiox_latent(const arma::mat& Y,
   arma::cube W = arma::zeros(n, q, mcmc);
 
   // CG telemetry: per-iteration CG iteration count and an integer code
-  // recording which preconditioner ran (0 unset / 1 jacobi / 2 ppcg / 3 vrpc).
+  // recording which preconditioner ran
+  // (0 unset / 1 jacobi / 2 vadu / 3 postcov).
   arma::ivec cg_iters(mcmc, arma::fill::zeros);
   arma::ivec cg_pcond(mcmc, arma::fill::zeros);
 
@@ -276,6 +336,8 @@ Rcpp::List spiox_latent(const arma::mat& Y,
   }
 
   bool theta_needs_updating = arma::any(update_Theta == 1);
+  auto mcmc_t0 = std::chrono::steady_clock::now();
+  auto mcmc_last_print = mcmc_t0;
 
   for(unsigned int m=0; m<mcmc; m++){
 
@@ -297,10 +359,12 @@ Rcpp::List spiox_latent(const arma::mat& Y,
     if(print_condition){
       const char* pc_name =
         cg_pcond(m) == 1 ? "jacobi"    :
-        cg_pcond(m) == 2 ? "posterior" : "n/a";
+        cg_pcond(m) == 2 ? "vadu"      :
+        cg_pcond(m) == 3 ? "postcov"   : "n/a";
       Rcpp::Rcout << "Iteration: " <<  m+1 << " of " << mcmc
                   << "  (CG: " << cg_iters(m)
-                  << " iters, pc=" << pc_name << ")" << endl;
+                  << " iters, pc=" << pc_name << ")  "
+                  << mcmc_eta_str(mcmc_t0, mcmc_last_print, m+1, mcmc) << endl;
     }
 
     bool interrupted = checkInterrupt();
@@ -317,6 +381,7 @@ Rcpp::List spiox_latent(const arma::mat& Y,
     Rcpp::Named("Ddiag") = Ddiag,
     Rcpp::Named("cg_iters") = cg_iters,
     Rcpp::Named("cg_preconditioner") = cg_pcond,
+    Rcpp::Named("pc_build_seconds") = iox_model.pc_build_seconds,
     Rcpp::Named("timings") = iox_model.timings,
     Rcpp::Named("markov_blanket") = iox_model.daggps[0].mblanket,
     Rcpp::Named("cache_map") = iox_model.daggps[0].cache_map
@@ -464,8 +529,18 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
                            int print_every = 0,
                            double tol = 1e-2,
                            int max_iter = 500,
-                           int vi_pred_smp = 0){
-  
+                           int vi_pred_smp = 0,
+                           int cg_preconditioner = 0){
+
+  // cg_preconditioner selector for the VI block (B,W) CG solve:
+  //   0 = auto    (resolves to POSTCOV for the latent VI fit, see latent_vi())
+  //   1 = JACOBI  2 = VADU  3 = POSTCOV
+  // VI always uses the joint block sampler, so every choice is honoured directly
+  // (no sampling=3 per-outcome fallback as in MCMC).
+  if(cg_preconditioner < 0 || cg_preconditioner > 3){
+    Rcpp::stop("cg_preconditioner must be in {0,1,2,3} (auto/jacobi/vadu/postcov).");
+  }
+
   // do min_iter iterations at least
   int nq = Y.n_cols * Y.n_rows;
   int min_iter = 40;
@@ -504,10 +579,16 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
                   Sigma_start,
                   Theta, 
                   not_updating_theta,
-                  Ddiag_start, // Need tau_sq for latent VI 
+                  Ddiag_start, // Need tau_sq for latent VI
                   matern,
                   num_threads, min_iter);
-  
+
+  // Pin a fixed PC if requested; cg_preconditioner = 0 (auto) leaves precond_choice
+  // at AUTO, which latent_vi() resolves to POSTCOV.
+  if(cg_preconditioner > 0){
+    iox_model.precond_choice = static_cast<SpIOX::PrecondChoice>(cg_preconditioner);
+  }
+
   double ll_pre = iox_model.latent_fit_eval();
   
   // storage
@@ -556,8 +637,10 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
   bool converged = false;
   bool collecting = false;
   int collect_counter = 0;
-  
+
   int i=0;
+  auto vi_t0 = std::chrono::steady_clock::now();
+  auto vi_last_print = vi_t0;
   while(!stop){
     i ++;
     
@@ -587,11 +670,18 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
     
     double max_rel_change = rel_change.max();
     
-    bool print_condition = (print_every>0);
-    if(print_every > 0 && !collecting){
-      if(i % print_every == 0){
-        Rcpp::Rcout << "Iteration: " << i << endl;
-      }
+    if(print_every > 0 && !collecting && (i % print_every == 0)){
+      const char* pc_name =
+        iox_model.last_precond_used == 1 ? "jacobi"  :
+        iox_model.last_precond_used == 2 ? "vadu"    :
+        iox_model.last_precond_used == 3 ? "postcov" : "n/a";
+      std::ostringstream rc;
+      rc << std::scientific << std::setprecision(2) << max_rel_change;
+      Rcpp::Rcout << "Iteration: " << i
+                  << "  (CG: " << iox_model.last_cg_iter
+                  << " iters, pc=" << pc_name << ")  "
+                  << "max rel change " << rc.str() << "  "
+                  << vi_progress_str(vi_t0, vi_last_print) << endl;
     }
     
     // storing for optimizing trace plots

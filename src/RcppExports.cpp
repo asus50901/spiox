@@ -296,8 +296,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // spiox_latent
-Rcpp::List spiox_latent(const arma::mat& Y, const arma::mat& X, const arma::mat& coords, const arma::field<arma::uvec>& custom_dag, const arma::mat& Beta_start, const arma::mat& W_start, const arma::mat& Sigma_start, const arma::mat& Theta_start, const arma::vec& Ddiag_start, int mcmc, int print_every, int matern, int dag_opts, bool sample_Beta, bool sample_Sigma, bool sample_Ddiag, const arma::uvec& update_Theta, int num_threads, int sampling, int cg_preconditioner);
-RcppExport SEXP _spiox_spiox_latent(SEXP YSEXP, SEXP XSEXP, SEXP coordsSEXP, SEXP custom_dagSEXP, SEXP Beta_startSEXP, SEXP W_startSEXP, SEXP Sigma_startSEXP, SEXP Theta_startSEXP, SEXP Ddiag_startSEXP, SEXP mcmcSEXP, SEXP print_everySEXP, SEXP maternSEXP, SEXP dag_optsSEXP, SEXP sample_BetaSEXP, SEXP sample_SigmaSEXP, SEXP sample_DdiagSEXP, SEXP update_ThetaSEXP, SEXP num_threadsSEXP, SEXP samplingSEXP, SEXP cg_preconditionerSEXP) {
+Rcpp::List spiox_latent(const arma::mat& Y, const arma::mat& X, const arma::mat& coords, const arma::field<arma::uvec>& custom_dag, const arma::mat& Beta_start, const arma::mat& W_start, const arma::mat& Sigma_start, const arma::mat& Theta_start, const arma::vec& Ddiag_start, int mcmc, int print_every, int matern, int dag_opts, bool sample_Beta, bool sample_Sigma, bool sample_Ddiag, const arma::uvec& update_Theta, int num_threads, int sampling, int cg_preconditioner, bool joint_BW, int cg_rebuild);
+RcppExport SEXP _spiox_spiox_latent(SEXP YSEXP, SEXP XSEXP, SEXP coordsSEXP, SEXP custom_dagSEXP, SEXP Beta_startSEXP, SEXP W_startSEXP, SEXP Sigma_startSEXP, SEXP Theta_startSEXP, SEXP Ddiag_startSEXP, SEXP mcmcSEXP, SEXP print_everySEXP, SEXP maternSEXP, SEXP dag_optsSEXP, SEXP sample_BetaSEXP, SEXP sample_SigmaSEXP, SEXP sample_DdiagSEXP, SEXP update_ThetaSEXP, SEXP num_threadsSEXP, SEXP samplingSEXP, SEXP cg_preconditionerSEXP, SEXP joint_BWSEXP, SEXP cg_rebuildSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -321,7 +321,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type num_threads(num_threadsSEXP);
     Rcpp::traits::input_parameter< int >::type sampling(samplingSEXP);
     Rcpp::traits::input_parameter< int >::type cg_preconditioner(cg_preconditionerSEXP);
-    rcpp_result_gen = Rcpp::wrap(spiox_latent(Y, X, coords, custom_dag, Beta_start, W_start, Sigma_start, Theta_start, Ddiag_start, mcmc, print_every, matern, dag_opts, sample_Beta, sample_Sigma, sample_Ddiag, update_Theta, num_threads, sampling, cg_preconditioner));
+    Rcpp::traits::input_parameter< bool >::type joint_BW(joint_BWSEXP);
+    Rcpp::traits::input_parameter< int >::type cg_rebuild(cg_rebuildSEXP);
+    rcpp_result_gen = Rcpp::wrap(spiox_latent(Y, X, coords, custom_dag, Beta_start, W_start, Sigma_start, Theta_start, Ddiag_start, mcmc, print_every, matern, dag_opts, sample_Beta, sample_Sigma, sample_Ddiag, update_Theta, num_threads, sampling, cg_preconditioner, joint_BW, cg_rebuild));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -347,8 +349,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // spiox_latent_vi
-Rcpp::List spiox_latent_vi(const arma::mat& Y, const arma::mat& X, const arma::mat& coords, const arma::field<arma::uvec>& custom_dag, int dag_opts, const arma::mat& Theta, const arma::mat& Sigma_start, const arma::mat& Beta_start, const arma::mat& W_start, const arma::vec& Ddiag_start, int matern, int num_threads, int print_every, double tol, int max_iter, int vi_pred_smp);
-RcppExport SEXP _spiox_spiox_latent_vi(SEXP YSEXP, SEXP XSEXP, SEXP coordsSEXP, SEXP custom_dagSEXP, SEXP dag_optsSEXP, SEXP ThetaSEXP, SEXP Sigma_startSEXP, SEXP Beta_startSEXP, SEXP W_startSEXP, SEXP Ddiag_startSEXP, SEXP maternSEXP, SEXP num_threadsSEXP, SEXP print_everySEXP, SEXP tolSEXP, SEXP max_iterSEXP, SEXP vi_pred_smpSEXP) {
+Rcpp::List spiox_latent_vi(const arma::mat& Y, const arma::mat& X, const arma::mat& coords, const arma::field<arma::uvec>& custom_dag, int dag_opts, const arma::mat& Theta, const arma::mat& Sigma_start, const arma::mat& Beta_start, const arma::mat& W_start, const arma::vec& Ddiag_start, int matern, int num_threads, int print_every, double tol, int max_iter, int vi_pred_smp, int cg_preconditioner);
+RcppExport SEXP _spiox_spiox_latent_vi(SEXP YSEXP, SEXP XSEXP, SEXP coordsSEXP, SEXP custom_dagSEXP, SEXP dag_optsSEXP, SEXP ThetaSEXP, SEXP Sigma_startSEXP, SEXP Beta_startSEXP, SEXP W_startSEXP, SEXP Ddiag_startSEXP, SEXP maternSEXP, SEXP num_threadsSEXP, SEXP print_everySEXP, SEXP tolSEXP, SEXP max_iterSEXP, SEXP vi_pred_smpSEXP, SEXP cg_preconditionerSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -368,7 +370,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type tol(tolSEXP);
     Rcpp::traits::input_parameter< int >::type max_iter(max_iterSEXP);
     Rcpp::traits::input_parameter< int >::type vi_pred_smp(vi_pred_smpSEXP);
-    rcpp_result_gen = Rcpp::wrap(spiox_latent_vi(Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, W_start, Ddiag_start, matern, num_threads, print_every, tol, max_iter, vi_pred_smp));
+    Rcpp::traits::input_parameter< int >::type cg_preconditioner(cg_preconditionerSEXP);
+    rcpp_result_gen = Rcpp::wrap(spiox_latent_vi(Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, W_start, Ddiag_start, matern, num_threads, print_every, tol, max_iter, vi_pred_smp, cg_preconditioner));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -457,9 +460,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"_spiox_spiox_H_list", (DL_FUNC) &_spiox_spiox_H_list, 5},
     {"_spiox_spiox_simulate", (DL_FUNC) &_spiox_spiox_simulate, 6},
     {"_spiox_spiox_response", (DL_FUNC) &_spiox_spiox_response, 15},
-    {"_spiox_spiox_latent", (DL_FUNC) &_spiox_spiox_latent, 20},
+    {"_spiox_spiox_latent", (DL_FUNC) &_spiox_spiox_latent, 22},
     {"_spiox_spiox_response_vi", (DL_FUNC) &_spiox_spiox_response_vi, 11},
-    {"_spiox_spiox_latent_vi", (DL_FUNC) &_spiox_spiox_latent_vi, 16},
+    {"_spiox_spiox_latent_vi", (DL_FUNC) &_spiox_spiox_latent_vi, 17},
     {"_spiox_spiox_predict", (DL_FUNC) &_spiox_spiox_predict, 11},
     {"_spiox_spiox_predict_part", (DL_FUNC) &_spiox_spiox_predict_part, 12},
     {"_spiox_spiox_latent_predict", (DL_FUNC) &_spiox_spiox_latent_predict, 11},

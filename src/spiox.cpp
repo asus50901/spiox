@@ -265,7 +265,7 @@ void SpIOX::update_BW_asis(int& cg_iter, arma::mat& B, arma::mat& W, bool sampli
   // near-exact.
   arma::vec bbefore = arma::zeros<arma::vec>(B.n_elem);
   arma::vec b = pcg_mf(post_prec_mv, apply_Minv, cg_iter, post_meansample,
-                       bbefore, 1e-6, n, num_threads);
+                       bbefore, 1e-6, pq, num_threads);
 
   B = arma::mat(b.memptr(), p, q);
   W = eta - X * B;
@@ -330,9 +330,17 @@ void SpIOX::gibbs_BW_block(int& cg_iter, PrecondChoice precond, bool sampling,
   // PC-specific state lives at function scope so the lambdas (captured by
   // reference) hold valid pointers throughout the pcg_mf call.
   arma::vec Mdiag_vec;                   // JACOBI
-  std::vector<arma::mat> chol_MBj;       // POSTERIOR: per-outcome p×p chol of M_B,j
-  arma::mat R_corr;                      // POSTERIOR: q×q correlation matrix of Σ
+  // PC factors live in members (bw_chol_MBj / bw_vadu_Minv / postcov factors).
+  // The rebuild cadence is governed by cg_rebuild (see pc_rebuild_now): a PC only
+  // accelerates CG and never shifts the target, so a frozen ("once") build is
+  // still valid.  Default cadence: POSTERIOR's expensive FSAI factor is built
+  // ONCE and frozen at the autostart θ/Ddiag; VADU's cheap Σ/Ddiag pieces are
+  // rebuilt ALWAYS (every sweep) to track the live operator (see below).
   std::function<void(const arma::vec&, arma::vec&)> apply_Minv;
+  // W-half apply (rW -> zW, each length nq).  Every non-JACOBI PC sets this; the
+  // shared symmetric block Gauss-Seidel wrapper below combines it with the exact
+  // B-solve so the B-W coupling (K = D^{-1}A) is preconditioned, not dropped.
+  std::function<void(const double*, double*)> apply_W;
 
   if(precond == PRECOND_JACOBI){
     // Diagonal of the joint precision operator.
@@ -359,72 +367,104 @@ void SpIOX::gibbs_BW_block(int& cg_iter, PrecondChoice precond, bool sampling,
       z_out = r_in / Mdiag_vec;
     };
 
-  } else {  // PRECOND_POSTERIOR
-    // Block-diagonal-on-(B,W) PC with cross-outcome Σ-mix on the W half.
-    //   PC = blkdiag(M_B, M_W)
-    //   M_B = blkdiag_j( diag(1/B_Var.col(j)) + X^T·diag(invD.col(j))·X )
-    //         — exact dense, per-outcome p×p; CG sees identity on the B sub-block.
-    //   M_W = blkdiag(H_A,j^T) · (R_corr ⊗ I) · blkdiag(H_A,j)
-    //         where R_corr = D_σ^{-1}·Σ·D_σ^{-1} is the correlation matrix of Σ.
-    //
-    // R_corr is the cheapest mid-mix that makes the W-half PC equal to A_W^{-1}
-    // in the D→0 limit: H_A,j absorbs the Q_jj scaling (H_A,j^T H_A,j ≈ σ_jj·K_j),
-    // so sandwiching with R_corr exactly cancels the duplicate σ scaling and
-    // recovers the (Σ ⊗ I) mix that A_W^{-1} has.  Reduces to a per-outcome PC
-    // when Σ is diagonal (R_corr = I).
-    //
-    // Build cost per Gibbs sweep: VAPREC factors reused via the build-once guard;
-    // per-outcome dense B Cholesky refreshed (invD changes); q×q R_corr trivial.
-    build_vaprec_factors();
+  } else if(precond == PRECOND_VADU){
+    // MULTIVARIATE "Vecchia approximation with diagonal update" (Kündig & Sigrist,
+    // multivariate).  Reuses the per-outcome prior Vecchia factors H_j and folds the
+    // likelihood diagonal into them, coupling outcomes EXACTLY (full Q):
+    //   P_VADU = Hᵀ(Q⊗I_n + diag(R⊙w))H,   H = blkdiag(H_1,…,H_q),
+    // exact on the prior (Hᵀ(Q⊗I)H IS the IOX prior precision) and folding the
+    // likelihood per outcome as H_jᵀ diag(R_j⊙w_j) H_j = B_jᵀ diag(w_j) B_j ≈ diag(w_j).
+    // The middle M = Q⊗I_n + diag(R⊙w) is block-diagonal in LOCATION order with
+    // M_i = Q + diag_j(R_i^{(j)}w_i^{(j)}), so P^{-1} = H^{-1}M^{-1}H^{-ᵀ} applies as a
+    // SEPARABLE, fully-parallel sweep: per-outcome H_j^{-ᵀ}/H_j^{-1} solves around a
+    // per-location q×q M_i^{-1} (build_vadu_Minv / vadu_mv_apply).  Reduces to the
+    // scalar dscale VADU when Q is diagonal.  B half: exact per-outcome dense Cholesky.
 
-    chol_MBj.assign(q, arma::mat());      // function-scope buffer; survives the lambda capture
-    for(unsigned int j = 0; j < q; ++j){
-      arma::mat DX = X;
-      DX.each_col() %= invD_mat.col(j);     // (D_j X)(i, c) = invD(i,j) · X(i, c)
-      arma::mat MBj = X.t() * DX;           // p×p, symmetric
-      MBj.diag()  += 1.0 / B_Var.col(j);    // add prior precision on the diag
-      // chol returns the upper-triangular R with R^T R = MBj.  symmatu silences
-      // the FP-asymmetry warning that arma occasionally raises on X^T D X.
-      chol_MBj[j] = arma::chol(arma::symmatu(MBj), "upper");
+    // VADU's only θ-dependent (expensive) object is the prior Vecchia factor H_j (via
+    // daggps[j]), which the θ-update owns — the PC never rebuilds it.  Every
+    // Σ/Ddiag-dependent piece (M_i^{-1}, MBj) is O(n·q³) cheap, so the default cadence
+    // (cg_rebuild = "always") RECOMPUTES both from the live Σ/Ddiag every sweep, keeping
+    // the PC tracking the current operator instead of going stale (which makes a frozen
+    // VADU's CG count climb as Σ/Ddiag drift).  cg_rebuild = "once" freezes them at the
+    // autostart values instead (guarded by vadu_pc_n_builds).
+    if(pc_rebuild_now(PRECOND_VADU, vadu_pc_n_builds)){
+      auto t_pc = std::chrono::steady_clock::now();
+      // B half: per-outcome p×p Cholesky from the current invD.
+      bw_chol_MBj.assign(q, arma::mat());
+      for(unsigned int j = 0; j < q; ++j){
+        arma::mat DX = X;
+        DX.each_col() %= invD_mat.col(j);
+        arma::mat MBj = X.t() * DX;
+        MBj.diag()  += 1.0 / B_Var.col(j);
+        bw_chol_MBj[j] = arma::chol(arma::symmatu(MBj), "upper");
+      }
+      // Multivariate middle: per-location M_i^{-1} = (Q + diag_j R_i^{(j)}w_i^{(j)})^{-1}.
+      build_vadu_Minv();
+      ++vadu_pc_n_builds;
+      pc_build_seconds += time_count(t_pc) / 1e6;
     }
 
-    // R_corr = D_σ^{-1} · Σ · D_σ^{-1}; identity if Σ is diagonal.
-    arma::vec inv_sqrt_diag = 1.0 / arma::sqrt(this->Sigma.diag());
-    R_corr = arma::diagmat(inv_sqrt_diag) * this->Sigma * arma::diagmat(inv_sqrt_diag);
+    // W half: P_VADU^{-1} = H^{-1} M^{-1} H^{-ᵀ} — per-outcome triangular solves
+    // around the per-location q×q M_i^{-1} (exact cross-outcome Q coupling).
+    apply_W = [&](const double* rW, double* zW){ vadu_mv_apply(rW, zW); };
 
-    apply_Minv = [&](const arma::vec& r_in, arma::vec& z_out){
-      arma::mat RB(const_cast<double*>(r_in.memptr()),       p, q, false, true);
-      arma::mat ZB(z_out.memptr(),                           p, q, false, true);
-      // ---- B half: per-outcome two triangular solves (p×p, tiny).  Kept
-      //              serial: arma::solve isn't reliably reentrant across OMP.
+  } else if(precond == PRECOND_POSTCOV){
+    // Multivariate latent posterior-conditional PC.  W half: a SINGLE block-Vecchia
+    // factor of the joint posterior covariance (q×q blocks couple all outcomes per
+    // location); no R_corr mix (the coupling lives in the blocks).  Decouples per
+    // outcome at diagonal Σ; cadence per cg_rebuild (AUTO → ALWAYS).  (B half +
+    // B–W coupling handled by the shared block Gauss-Seidel wrapper after the chain.)
+    if(pc_rebuild_now(PRECOND_POSTCOV, postcov_n_builds)){
+      auto t_pc = std::chrono::steady_clock::now();
+      bw_chol_MBj.assign(q, arma::mat());
       for(unsigned int j = 0; j < q; ++j){
-        arma::vec tmp = arma::solve(arma::trimatl(chol_MBj[j].t()), RB.col(j),
-                                    arma::solve_opts::fast);
-        ZB.col(j)     = arma::solve(arma::trimatu(chol_MBj[j]),     tmp,
-                                    arma::solve_opts::fast);
+        arma::mat DX = X;
+        DX.each_col() %= invD_mat.col(j);
+        arma::mat MBj = X.t() * DX;
+        MBj.diag()  += 1.0 / B_Var.col(j);
+        bw_chol_MBj[j] = arma::chol(arma::symmatu(MBj), "upper");
       }
-      // ---- W half: per-outcome H_A · r, dense q×q Σ-correlation mix, per-outcome H_A^T.
-      arma::mat Y(n, q);
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(num_threads)
-#endif
-      for(int j = 0; j < (int)q; ++j){
-        Eigen::Map<const Eigen::VectorXd> Rj(r_in.memptr() + Nb + (arma::uword)j * n, n);
-        Eigen::Map<Eigen::VectorXd>       Yj(Y.memptr()    + (arma::uword)j * n, n);
-        Yj.noalias() = vaprec_H_eigen[j] * Rj;
-      }
-      arma::mat U = Y * R_corr;   // n×q · q×q dense mid-mix (cheap for small q)
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(num_threads)
-#endif
-      for(int j = 0; j < (int)q; ++j){
-        Eigen::Map<const Eigen::VectorXd> Uj(U.memptr()     + (arma::uword)j * n, n);
-        Eigen::Map<Eigen::VectorXd>       Zj(z_out.memptr() + Nb + (arma::uword)j * n, n);
-        Zj.noalias() = vaprec_Ht_eigen[j] * Uj;
-      }
+      build_postcov_factors();
+      pc_build_seconds += time_count(t_pc) / 1e6;
+    }
+    // W half: block fwd/back substitution over the joint factor.
+    apply_W = [&](const double* rW, double* zW){ postcov_apply(rW, zW); };
+
+  }
+
+  // Combine the exact B-solve with the chosen W-half (apply_W) via SYMMETRIC BLOCK
+  // GAUSS-SEIDEL on the joint precision P = [[M_BB, Kᵀ],[K, A_W]], K = D^{-1}A (the B–W
+  // coupling the plain block-diagonal PC dropped — strong under fixed-effect/spatial
+  // confounding):
+  //   u_B = M_BB^{-1} r_B
+  //   z_W = A_W^PC ( r_W − D^{-1}X·u_B )
+  //   z_B = M_BB^{-1} ( r_B − XᵀD^{-1}·z_W )
+  // SPD whenever M_BB and A_W^PC are SPD, so it stays a valid CG preconditioner; costs
+  // one extra exact p×p B-solve + two cheap coupling mults over the block-diagonal PC.
+  // JACOBI keeps its own (pure-diagonal) apply_Minv; every other PC is wrapped here.
+  if(precond != PRECOND_JACOBI){
+    apply_Minv = [&](const arma::vec& r_in, arma::vec& z_out){
+      arma::mat RB(const_cast<double*>(r_in.memptr()),      p, q, false, true);
+      arma::mat RW(const_cast<double*>(r_in.memptr() + Nb), n, q, false, true);
+      arma::mat ZB(z_out.memptr(),                          p, q, false, true);
+      arma::mat ZW(z_out.memptr() + Nb,                     n, q, false, true);
+      auto Bsolve = [&](const arma::mat& rhs, arma::mat& out){
+        for(unsigned int j = 0; j < q; ++j){
+          arma::vec tmp = arma::solve(arma::trimatl(bw_chol_MBj[j].t()), rhs.col(j),
+                                      arma::solve_opts::fast);
+          out.col(j)    = arma::solve(arma::trimatu(bw_chol_MBj[j]),     tmp,
+                                      arma::solve_opts::fast);
+        }
+      };
+      arma::mat uB(p, q);
+      Bsolve(RB, uB);                                              // u_B = M_BB^{-1} r_B
+      arma::vec tWv = arma::vectorise(RW - invD_mat % (X * uB));   // r_W − K u_B
+      apply_W(tWv.memptr(), z_out.memptr() + Nb);                  // z_W = A_W^PC(·) -> ZW
+      arma::mat tB = RB - X.t() * (invD_mat % ZW);                 // r_B − Kᵀ z_W
+      Bsolve(tB, ZB);                                              // z_B = M_BB^{-1} t_B
     };
   }
-  
+
   arma::mat cW = invD_mat % Y;
   arma::mat cB = X.t() * cW;
   
@@ -466,7 +506,7 @@ void SpIOX::gibbs_BW_block(int& cg_iter, PrecondChoice precond, bool sampling,
   // budget at 2·max(POSTERIOR iters) for a fair head-to-head comparison.
   const int cg_maxit = (cg_maxit_override > 0)
                        ? cg_maxit_override
-                       : static_cast<int>(n);
+                       : static_cast<int>(npq);
   arma::vec sol = pcg_mf(post_prec_mv, apply_Minv, cg_iter, rhs, x0,
                          5*1e-5, cg_maxit, num_threads);
 
@@ -478,7 +518,117 @@ void SpIOX::gibbs_BW_block(int& cg_iter, PrecondChoice precond, bool sampling,
   YXB += X * (B_old - B);
 }
 
+void SpIOX::gibbs_w_block_precision(int& cg_iter, PrecondChoice precond,
+                                    bool sampling, int cg_maxit_override){
+  // W | B, Σ, θ, D  via precision-domain PCG with B held fixed at its current
+  // value.  This is the W-only counterpart of gibbs_BW_block: identical
+  // conditional W precision and identical W-half preconditioner, but B is NOT in
+  // the system — it is sampled separately (conjugate B|W via update_B, then a
+  // non-centred ASIS refresh).  Used by the blocked route (joint_BW = false).
+  //
+  //   conditional precision : P_WW = Λ_W + diag(invD)
+  //     Λ_W w : Hw.col(j)=H_j w.col(j); HwQ=Hw·Q; out.col(i)=H_iᵀ HwQ.col(i)
+  //   data term             : cW   = invD ⊙ (Y - XB)
+  //   Bhattacharya noise    : prior η ~ N(0, Λ_W)  (blkdiag(Hᵀ)·vec(Z·Siᵀ)),
+  //                           lik   ξ ~ N(0, D⁻¹)   (Z ⊙ invSqrtD).
 
+  // per-entry inverse noise variance (zero at missing)
+  arma::mat invD_mat(n, q, arma::fill::zeros);
+  arma::mat invSqrtD_mat(n, q, arma::fill::zeros);
+  for(unsigned int j = 0; j < q; ++j){
+    const double invDj  = 1.0 / Ddiag(j);
+    const double invSDj = 1.0 / std::sqrt(Ddiag(j));
+    for(unsigned int i = 0; i < n; ++i){
+      if(!missing_mat(i, j)){
+        invD_mat(i, j)     = invDj;
+        invSqrtD_mat(i, j) = invSDj;
+      }
+    }
+  }
+
+  const arma::uword Nw = n * q;
+
+  // ----- conditional W precision multiply: P_WW w = Λ_W w + invD ⊙ w -----
+  auto wprec_mv = [&](const arma::vec& x_in, arma::vec& y_out){
+    arma::mat Win (const_cast<double*>(x_in.memptr()), n, q, false, true);
+    arma::mat Wout(y_out.memptr(),                     n, q, false, true);
+    arma::mat Hw(n, q);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+    for(unsigned int j = 0; j < q; ++j) Hw.col(j) = daggps[j].H_times_A(Win.col(j));
+    arma::mat HwQ = Hw * Q;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+    for(unsigned int i = 0; i < q; ++i)
+      Wout.col(i) = daggps[i].Ht_times_A(HwQ.col(i)) + invD_mat.col(i) % Win.col(i);
+  };
+
+  // ----- W-half preconditioner (mirrors gibbs_BW_block, B half dropped) -----
+  arma::vec Mdiag_vec;   // JACOBI
+  std::function<void(const arma::vec&, arma::vec&)> apply_Minv;
+
+  if(precond == PRECOND_JACOBI){
+    arma::mat H_col_sq(n, q);
+    for(unsigned int i = 0; i < q; ++i) H_col_sq.col(i) = daggps[i].H_col_squared_norms();
+    arma::mat Mdiag_W(n, q);
+    for(unsigned int i = 0; i < q; ++i)
+      Mdiag_W.col(i) = Q(i, i) * H_col_sq.col(i) + invD_mat.col(i);
+    Mdiag_vec = arma::vectorise(Mdiag_W);
+    const double diag_floor = 1e-12;
+    for(arma::uword i = 0; i < Mdiag_vec.n_elem; ++i)
+      if(!(Mdiag_vec(i) > diag_floor)) Mdiag_vec(i) = diag_floor;
+    apply_Minv = [&](const arma::vec& r_in, arma::vec& z_out){ z_out = r_in / Mdiag_vec; };
+
+  } else if(precond == PRECOND_VADU){  // cadence governed by cg_rebuild (default ALWAYS).
+    if(pc_rebuild_now(PRECOND_VADU, vadu_pc_n_builds)){
+      auto t_pc = std::chrono::steady_clock::now();
+      build_vadu_Minv();   // per-location M_i^{-1} = (Q + diag_j R_i^{(j)}w_i^{(j)})^{-1}
+      ++vadu_pc_n_builds;
+      pc_build_seconds += time_count(t_pc) / 1e6;
+    }
+    apply_Minv = [&](const arma::vec& r_in, arma::vec& z_out){
+      vadu_mv_apply(r_in.memptr(), z_out.memptr());   // H^{-1} M^{-1} H^{-ᵀ}
+    };
+
+  } else if(precond == PRECOND_POSTCOV){
+    // Multivariate latent posterior-conditional: a SINGLE block-Vecchia factor of
+    // the joint posterior covariance (q×q blocks couple all outcomes per location
+    // via R_i = Λ_iΣΛ_i shrunk by the local datum).  No R_corr mix — the coupling
+    // is inside the factor.  Decouples per outcome at diagonal Σ.  Default cadence ONCE.
+    if(pc_rebuild_now(PRECOND_POSTCOV, postcov_n_builds)){
+      auto t_pc = std::chrono::steady_clock::now();
+      build_postcov_factors();
+      pc_build_seconds += time_count(t_pc) / 1e6;
+    }
+    apply_Minv = [&](const arma::vec& r_in, arma::vec& z_out){
+      postcov_apply(r_in.memptr(), z_out.memptr());
+    };
+
+  }
+
+  // ----- RHS (Bhattacharya) -----
+  arma::mat resid = Y - X * B;            // Y is 0 at missing; invD is 0 there
+  arma::mat cW    = invD_mat % resid;
+  arma::mat Unorm, Zlik_sc;
+  if(sampling){
+    Unorm = arma::randn(n, q) * Si.t();
+    for(unsigned int j = 0; j < q; ++j) Unorm.col(j) = daggps[j].Ht_times_A(Unorm.col(j));
+    Zlik_sc = arma::randn(n, q) % invSqrtD_mat;
+  } else {
+    Unorm   = arma::zeros(n, q);
+    Zlik_sc = arma::zeros(n, q);
+  }
+  arma::vec rhs = arma::vectorise(cW + Unorm + Zlik_sc);
+
+  arma::vec x0 = arma::zeros<arma::vec>(Nw);
+  const int cg_maxit = (cg_maxit_override > 0) ? cg_maxit_override : static_cast<int>(nq);
+  arma::vec sol = pcg_mf(wprec_mv, apply_Minv, cg_iter, rhs, x0,
+                         5*1e-5, cg_maxit, num_threads);
+
+  W = arma::mat(sol.memptr(), n, q);
+}
 
 void SpIOX::vi_Beta_UQ(){
   if(vi_it > vi_min_iter){
@@ -890,7 +1040,8 @@ void SpIOX::w_sequential_singlesite(const arma::uvec& theta_changed){
 
 }
 
-void SpIOX::gibbs_w_sequential_byoutcome(int& cg_iter, PrecondChoice precond){
+void SpIOX::gibbs_w_sequential_byoutcome(int& cg_iter, PrecondChoice precond,
+                                         int cg_maxit_override){
   // Per-outcome Gibbs update of W.col(j) | W_{-j}, B, Σ, Ddiag, Y.
   //
   // Conditional model (Gaussian conditional from the IOX latent prior):
@@ -908,22 +1059,39 @@ void SpIOX::gibbs_w_sequential_byoutcome(int& cg_iter, PrecondChoice precond){
   //     + sqrt(Q_jj) · H_jᵀ · z_prior   (z_prior ~ N(0, I_n))
   //     + invSqrtD ⊙ z_lik              (z_lik   ~ N(0, I_n) zeroed at missing)
   //
-  // Solved by matrix-free PCG.  Both supported preconditioners use Eigen
-  // ops via daggps[j] — no arma::sp_mat is materialised here.
+  // Solved by matrix-free PCG.  The supported preconditioners use Eigen ops via
+  // daggps[j] — no arma::sp_mat is materialised here.
   //
-  // PRECOND_JACOBI    : M^{-1} = diag(A_j)^{-1}
-  //                     diag(A_j)(k) = Q_jj · ||H_j.col(k)||² + invD(k)
-  // PRECOND_POSTERIOR : M^{-1} = H_A,jᵀ H_A,j   (two sparse mults via Eigen)
-  //                     where H_A,j is the Vecchia precision factor of A_j
-  //                     built once per chain by build_vaprec_factors().
-  //                     This is the per-outcome analogue of the BW POSTERIOR
-  //                     PC, since each conditional precision A_j has the same
-  //                     "Vecchia of K_j-precision + diagonal" shape that
-  //                     vaprec is designed for.
+  // PRECOND_JACOBI : M^{-1} = diag(A_j)^{-1}
+  //                  diag(A_j)(k) = Q_jj · ||H_j.col(k)||² + invD(k)
+  // PRECOND_VADU   : per-outcome Vecchia-diagonal-update factor (see below).
 
-  if(precond == PRECOND_POSTERIOR){
-    build_vaprec_factors();   // idempotent
+  // POSTCOV (the joint multivariate factor) has no cross-outcome term to exploit
+  // here — the sampling=3 operator A_j is already per-outcome — so it falls back to
+  // VADU.  Build (or rebuild) the per-outcome VADU factor honouring cg_rebuild.
+  if(precond == PRECOND_POSTCOV) precond = PRECOND_VADU;
+  if(precond == PRECOND_VADU){
+    // Per-outcome VADU: P_VADU,j^{-1} r = H_j^{-1}[ (H_j^{-T} r) / dscale_j^2 ],
+    // dscale_j = sqrt(R_j ⊙ invD_j + Q_jj), R_j = sqrtR_j^2 (the per-location
+    // Vecchia conditional variance of C_j).  No cross-outcome Σ-mix (R_corr = I)
+    // since the sampling=3 operator A_j is already per-outcome.  Cadence honours
+    // cg_rebuild (default ONCE under the simplified UI; "always" tracks Σ/Ddiag).
+    if(pc_rebuild_now(PRECOND_VADU, vadu_pc_n_builds)){
+      auto t_pc = std::chrono::steady_clock::now();
+      bw_vadu_dscale.assign(q, arma::vec());
+      for(int j = 0; j < (int)q; ++j){
+        arma::vec invDj_vec(n, arma::fill::zeros);
+        for(int i = 0; i < (int)n; ++i)
+          if(!missing_mat(i, j)) invDj_vec(i) = 1.0 / Ddiag(j);
+        arma::vec Rj = arma::square(daggps[j].sqrtR);
+        bw_vadu_dscale[j] = arma::sqrt(Rj % invDj_vec + Q(j, j));
+      }
+      ++vadu_pc_n_builds;
+      pc_build_seconds += time_count(t_pc) / 1e6;
+    }
   }
+
+  const bool has_missing = Y_needs_filling;
 
   arma::mat urands = arma::randn(n, q);
   arma::mat vrands = arma::randn(n, q);
@@ -963,13 +1131,11 @@ void SpIOX::gibbs_w_sequential_byoutcome(int& cg_iter, PrecondChoice precond){
     // PC apply
     arma::vec Mdiag;                                       // JACOBI: lives at outer scope so the lambda's reference stays valid
     std::function<void(const arma::vec&, arma::vec&)> apply_Minv;
-    if(precond == PRECOND_POSTERIOR){
+    if(precond == PRECOND_VADU){
+      // Per-outcome VADU: z = H_j^{-1}[ (H_j^{-T} r) / dscale_j^2 ].
       apply_Minv = [&, j](const arma::vec& r_in, arma::vec& z_out){
-        z_out.set_size(n);
-        Eigen::Map<const Eigen::VectorXd> Re(r_in.memptr(),  n);
-        Eigen::Map<Eigen::VectorXd>       Ze(z_out.memptr(), n);
-        Eigen::VectorXd y = vaprec_H_eigen[j]  * Re;       // y = H_A · r
-        Ze.noalias()      = vaprec_Ht_eigen[j] * y;        // z = H_Aᵀ · y
+        arma::vec t = daggps[j].Ht_solve_A(r_in) / bw_vadu_dscale[j];
+        z_out = daggps[j].H_solve_A(t / bw_vadu_dscale[j]);
       };
     } else {  // PRECOND_JACOBI
       Mdiag = Qjj * daggps[j].H_col_squared_norms() + invD;
@@ -998,7 +1164,8 @@ void SpIOX::gibbs_w_sequential_byoutcome(int& cg_iter, PrecondChoice precond){
     // PCG solve (warm-started from current W.col(j))
     int it_j = 0;
     arma::vec x0 = W.col(j);
-    W.col(j) = pcg_mf(A_matvec, apply_Minv, it_j, rhs, x0, 1e-5, n, num_threads);
+    const int maxit_j = (cg_maxit_override > 0) ? std::min((int)n, cg_maxit_override) : (int)n;
+    W.col(j) = pcg_mf(A_matvec, apply_Minv, it_j, rhs, x0, 1e-5, maxit_j, num_threads);
     cg_iter_sum += it_j;
 
     V.col(j) = daggps[j].H_times_A(W.col(j));              // keep V in sync for next j
@@ -1007,153 +1174,235 @@ void SpIOX::gibbs_w_sequential_byoutcome(int& cg_iter, PrecondChoice precond){
   cg_iter = cg_iter_sum;
 }
 
-// ---------------------------------------------------------------------------
-// build_vaprec_factors : Per-outcome Vecchia factor of A_j = Q_jj·H_jᵀH_j +
-//   diag(W_j) where W_j(i) = 1/Ddiag(j) at obs, 0 at miss.  At each location
-//   i with parents N(i), compute the local Vecchia regression on the
-//   (m+1)x(m+1) sub-block of A_j: coef = A_NN⁻¹·A_Ni, cond_var = A_ii − coef·A_Ni.
-//   Store (sqrtR_A, h_A) per outcome.  Children list (DAG shared across q
-//   outcomes) is also precomputed.  Idempotent: no-op if already built.
-// ---------------------------------------------------------------------------
-void SpIOX::build_vaprec_factors(){
-  if(vaprec_n_builds > 0) return;
 
-  // ---- Precompute children list (DAG is shared across outcomes) ----
-  // vaprec_children(i) = [k, t] rows where i = daggps[*].dag(k)(t).
-  {
-    std::vector<std::vector<std::pair<unsigned,unsigned>>> ci(n);
-    for(int k = 0; k < (int)n; ++k){
-      const arma::uvec& pk = daggps[0].dag(k);
-      for(arma::uword t = 0; t < pk.n_elem; ++t){
-        ci[pk(t)].push_back({(unsigned)k, (unsigned)t});
-      }
-    }
-    vaprec_children = arma::field<arma::umat>(n);
-    for(int i = 0; i < (int)n; ++i){
-      vaprec_children(i).set_size(ci[i].size(), 2);
-      for(size_t r = 0; r < ci[i].size(); ++r){
-        vaprec_children(i)(r, 0) = ci[i][r].first;
-        vaprec_children(i)(r, 1) = ci[i][r].second;
-      }
+// One-time DAG-only precompute for postcov (see spiox.h postcov_*): the level
+// schedule (for the parallel block solve), the children adjacency (for the back-solve
+// gather), and the preallocated block storage + apply buffer.  Independent of θ/Σ/Ddiag,
+// so it runs once and is reused across every rebuild and apply.
+void SpIOX::postcov_setup(){
+  // levels: level[i] = 1 + max level over parents (0 for roots).  daggps[0].dag(i)
+  // holds indices < i (DAG order), so a single forward pass suffices.
+  arma::uvec level(n, arma::fill::zeros);
+  arma::uword maxlev = 0;
+  for(int i = 0; i < (int)n; ++i){
+    const arma::uvec& par = daggps[0].dag(i);
+    arma::uword lev = 0;
+    for(arma::uword t = 0; t < par.n_elem; ++t) lev = std::max(lev, level(par(t)) + 1);
+    level(i) = lev;
+    maxlev = std::max(maxlev, lev);
+  }
+  const arma::uword nlev = maxlev + 1;
+  // counting sort of locations by level -> order, level_ptr
+  arma::uvec cnt(nlev, arma::fill::zeros);
+  for(int i = 0; i < (int)n; ++i) cnt(level(i))++;
+  postcov_level_ptr.set_size(nlev + 1);
+  postcov_level_ptr(0) = 0;
+  for(arma::uword L = 0; L < nlev; ++L)
+    postcov_level_ptr(L + 1) = postcov_level_ptr(L) + cnt(L);
+  postcov_order.set_size(n);
+  arma::uvec fill = postcov_level_ptr.head(nlev);   // running write cursor per level
+  for(int i = 0; i < (int)n; ++i) postcov_order(fill(level(i))++) = (arma::uword)i;
+
+  // children adjacency: invert the DAG (for each k and parent-position t, register
+  // (k, t) under that parent) — needed for the race-free gather-form back-solve.
+  std::vector<std::vector<arma::uword>> ck(n), ct(n);
+  for(int k = 0; k < (int)n; ++k){
+    const arma::uvec& par = daggps[0].dag(k);
+    for(arma::uword t = 0; t < par.n_elem; ++t){
+      ck[par(t)].push_back((arma::uword)k);
+      ct[par(t)].push_back(t);
     }
   }
-
-  vaprec_sqrtR.assign(q, arma::vec());
-  vaprec_h.assign(q, arma::field<arma::vec>());
-
-  for(int j = 0; j < (int)q; ++j){
-    vaprec_sqrtR[j].set_size(n);
-    vaprec_h[j] = arma::field<arma::vec>(n);
-
-    const double Qjj  = Q(j, j);
-    const double invDj = 1.0 / Ddiag(j);
-
-    // A_j[a, b] = Q_jj·(H_jᵀ H_j)[a,b] + δ_{ab}·W_j(a).
-    auto A_at = [&](int a, int b) -> double {
-      double KinvAB = 0.0;
-      // k = a (if b ∈ ax(a))
-      {
-        const arma::vec& hrows_a = daggps[j].hrows(a);
-        const arma::uvec& ax_a   = daggps[j].ax(a);
-        double H_aa = 0, H_ab = 0;
-        for(arma::uword t = 0; t < ax_a.n_elem; ++t){
-          if(ax_a(t) == (arma::uword)a) H_aa = hrows_a(t);
-          if(ax_a(t) == (arma::uword)b) H_ab = hrows_a(t);
-        }
-        if(H_aa != 0 && H_ab != 0) KinvAB += H_aa * H_ab;
-      }
-      // k = b (if a ∈ ax(b)), avoiding double-count when a == b
-      if(a != b){
-        const arma::vec& hrows_b = daggps[j].hrows(b);
-        const arma::uvec& ax_b   = daggps[j].ax(b);
-        double H_ba = 0, H_bb = 0;
-        for(arma::uword t = 0; t < ax_b.n_elem; ++t){
-          if(ax_b(t) == (arma::uword)a) H_ba = hrows_b(t);
-          if(ax_b(t) == (arma::uword)b) H_bb = hrows_b(t);
-        }
-        if(H_ba != 0 && H_bb != 0) KinvAB += H_ba * H_bb;
-      }
-      // common children
-      const arma::umat& ch_a = vaprec_children(a);
-      const arma::umat& ch_b = vaprec_children(b);
-      arma::uword ia = 0, ib = 0;
-      while(ia < ch_a.n_rows && ib < ch_b.n_rows){
-        const unsigned ka = ch_a(ia, 0);
-        const unsigned kb = ch_b(ib, 0);
-        if(ka == kb){
-          const arma::vec& hrows_k = daggps[j].hrows(ka);
-          const double H_ka = hrows_k(1 + ch_a(ia, 1));
-          const double H_kb = hrows_k(1 + ch_b(ib, 1));
-          KinvAB += H_ka * H_kb;
-          ++ia; ++ib;
-        } else if(ka < kb){
-          ++ia;
-        } else {
-          ++ib;
-        }
-      }
-      double val = Qjj * KinvAB;
-      if(a == b && !missing_mat(a, j)) val += invDj;
-      return val;
-    };
-
-    for(int i = 0; i < (int)n; ++i){
-      const arma::uvec& parents_i = daggps[j].dag(i);
-      const arma::uword m_i = parents_i.n_elem;
-
-      if(m_i == 0){
-        vaprec_sqrtR[j](i) = std::sqrt(std::max(A_at(i, i), 1e-12));
-        vaprec_h[j](i) = arma::vec();
-      } else {
-        arma::mat A_NN(m_i, m_i);
-        for(arma::uword a = 0; a < m_i; ++a)
-          for(arma::uword b = 0; b < m_i; ++b)
-            A_NN(a, b) = A_at(parents_i(a), parents_i(b));
-        arma::vec A_iN(m_i);
-        for(arma::uword a = 0; a < m_i; ++a)
-          A_iN(a) = A_at(i, parents_i(a));
-
-        arma::vec coef;
-        bool ok = arma::solve(coef, arma::symmatu(A_NN), A_iN,
-                              arma::solve_opts::likely_sympd);
-        if(!ok) coef = arma::vec(m_i, arma::fill::zeros);
-        double cond_var = A_at(i, i) - arma::dot(coef, A_iN);
-        if(!(cond_var > 0)) cond_var = 1e-12;
-        vaprec_sqrtR[j](i) = std::sqrt(cond_var);
-        vaprec_h[j](i)     = coef;
-      }
-    }
+  postcov_child_k.set_size(n);
+  postcov_child_t.set_size(n);
+  for(int i = 0; i < (int)n; ++i){
+    postcov_child_k(i) = arma::uvec(ck[i]);
+    postcov_child_t(i) = arma::uvec(ct[i]);
   }
 
-  // Eigen mirror of H_A,j (col-major lower triangular) plus explicit
-  // transpose (upper) for the two-mult apply.  Built from the arma rep
-  // above; same one-time amortisation as build_vaprec_factors itself.
-  vaprec_H_eigen.assign(q, Eigen::SparseMatrix<double>());
-  vaprec_Ht_eigen.assign(q, Eigen::SparseMatrix<double>());
-  for(int j = 0; j < (int)q; ++j){
-    std::vector<Eigen::Triplet<double>> trips;
-    arma::uword nnz_guess = n;
-    for(int i = 0; i < (int)n; ++i) nnz_guess += daggps[j].dag(i).n_elem;
-    trips.reserve(nnz_guess);
-    for(int i = 0; i < (int)n; ++i){
-      const double inv_sqrtR = 1.0 / vaprec_sqrtR[j](i);
-      trips.emplace_back(i, i, inv_sqrtR);
-      const arma::uvec& parents_i = daggps[j].dag(i);
-      const arma::vec&  h_i       = vaprec_h[j](i);
-      for(arma::uword t = 0; t < parents_i.n_elem; ++t){
-        trips.emplace_back(i, (int)parents_i(t), -h_i(t) * inv_sqrtR);
-      }
-    }
-    vaprec_H_eigen[j].resize(n, n);
-    vaprec_H_eigen[j].setFromTriplets(trips.begin(), trips.end());
-    vaprec_H_eigen[j].makeCompressed();
-    vaprec_Ht_eigen[j] = vaprec_H_eigen[j].transpose();
-    vaprec_Ht_eigen[j].makeCompressed();
-  }
+  // preallocate dense block storage (overwritten in place by every rebuild) + buffers
+  postcov_L.assign(n, arma::mat(q, q, arma::fill::zeros));
+  postcov_E.assign(n, arma::mat(q, q, arma::fill::zeros));
+  postcov_D.assign(n, arma::mat());
+  for(int i = 0; i < (int)n; ++i)
+    postcov_D[i].set_size(q, daggps[0].dag(i).n_elem);   // col t = d_i^{(t)} (q-vector)
+  postcov_buf.set_size(q, n);
+  postcov_g.set_size(q, n);
+  // per-thread apply scratch (avoids malloc churn / contention in the parallel solve)
+  const int nt = std::max(1, num_threads);
+  postcov_acc.assign(nt, arma::vec(q));
+  postcov_u.assign(nt, arma::vec(q));
 
-  ++vaprec_n_builds;
+  postcov_setup_done = true;
 }
 
+// Multivariate POSTCOV: (re)compute the dense q×q blocks of the factor U.  Per
+// location i, reusing b_i^{(j)} = daggps[j].h(i), sqrtR_i^{(j)} = daggps[j].sqrtR(i)
+// (shared parents daggps[0].dag(i)), coupled across outcomes by Σ via Q = Σ^{-1}:
+//     R_i^{-1} = Λ_i^{-1} Q Λ_i^{-1}            (Λ_i = diag_j sqrtR_i^{(j)}; no inverse)
+//     K_i = R_i^{-1} + Ω_i,  F_i = K_i^{-1} = L_i L_iᵀ
+//     postcov_L[i] = L_i ;  parent block -E_i D_i^{(t)} stored as
+//     postcov_E[i] = L_iᵀΛ_i^{-1}Q (= L_iᵀR_i^{-1} with cols ·sqrtR) and
+//     postcov_D[i] col t = b_i^{(t)}/sqrtR_i  (the diagonal of D_i^{(t)}).
+// Storage is preallocated by postcov_setup() and overwritten in place (cheap
+// rebuilds); rows are independent so the loop is OpenMP-parallel.
+void SpIOX::build_postcov_factors(){
+  if(!postcov_setup_done) postcov_setup();
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int i = 0; i < (int)n; ++i){
+    arma::vec sd(q), inv_sd(q);
+    for(int j = 0; j < (int)q; ++j){ sd(j) = daggps[j].sqrtR(i); inv_sd(j) = 1.0 / sd(j); }
+    arma::mat Rinv = Q;                                  // R_i^{-1} = Λ^{-1} Q Λ^{-1}
+    Rinv.each_col() %= inv_sd;
+    Rinv.each_row() %= inv_sd.t();
+    arma::mat K = Rinv;                                  // K_i = R_i^{-1} + Ω_i
+    for(int j = 0; j < (int)q; ++j)
+      if(!missing_mat(i, j)) K(j, j) += 1.0 / Ddiag(j);
+    arma::mat F = arma::inv_sympd(arma::symmatu(K));     // F_i = K_i^{-1} = L_i L_iᵀ
+    postcov_L[i] = arma::chol(arma::symmatu(F), "lower");   // in place (q×q preallocated)
+
+    const arma::uvec& par = daggps[0].dag(i);
+    const arma::uword mi  = par.n_elem;
+    if(mi == 0) continue;
+    // Parent-t block -L_i^{-1}G_i^{(t)} = -E_i D_i^{(t)} with E_i location-only, D_i^{(t)} diagonal.
+    // E_i = (L_iᵀ R_i^{-1}) Λ_i = L_iᵀ Λ_i^{-1} Q  (scale columns of L_iᵀR_i^{-1} by sqrtR).
+    postcov_E[i] = postcov_L[i].t() * Rinv;        // L_iᵀ R_i^{-1}        (in place, q×q)
+    postcov_E[i].each_row() %= sd.t();                // · Λ_i  ⇒  L_iᵀ Λ_i^{-1} Q
+    for(arma::uword t = 0; t < mi; ++t)                  // d_i^{(t)} = b_i^{(t)} / sqrtR_i
+      for(int j = 0; j < (int)q; ++j)
+        postcov_D[i](j, t) = daggps[j].h(i)(t) * inv_sd(j);
+  }
+  ++postcov_n_builds;
+}
+
+// Apply M^{-1} = U^{-1} U^{-ᵀ} to one W-block (r_w / z_w length nq, outcome-major),
+// LEVEL-SCHEDULED so the block substitution is OpenMP-parallel over locations rather
+// than serial along the DAG.  Uses the factored parent block -E_i D_i^{(t)} (E_i q×q,
+// D_i^{(t)} diagonal): the parent/child gather is a cheap diagonal weighting (O(mq)) and
+// each location does ONE q×q gemv (E_i in fwd, E_iᵀ in back) instead of m.  Two q×n buffers:
+//   back (Uᵀ s = r): levels DOWN; acc = r_i + Σ_child d_k^{(t)}⊙g_k; s_i = L_iᵀacc; g_i = E_iᵀs_i
+//   fwd  (U  z = s): levels UP;   u = Σ_t d_i^{(t)}⊙z_par(t); s_i = L_i(s_i + E_i u)
+// g_i is precomputed when s_i is finalised — children sit at higher levels, so g_k is ready
+// before any parent reads it.  Each level is its own `omp parallel for`; a single region
+// spanning both passes was measured *slower* — libgomp reuses the team across the repeated
+// dispatches, and the residual parallel ceiling is the DAG's ~120-level critical path.
+void SpIOX::postcov_apply(const double* r_w, double* z_w){
+  arma::mat Rmat(const_cast<double*>(r_w), n, q, false, true);
+  postcov_buf = Rmat.t();                    // q×n location-major (col i = r_i)
+  arma::mat& s = postcov_buf;
+  arma::mat& g = postcov_g;                  // back-pass: g_i = E_iᵀ s_i (i's parents read it)
+  const int nlev = (int)postcov_level_ptr.n_elem - 1;
+
+  for(int L = nlev - 1; L >= 0; --L){          // back-solve Uᵀ s = r
+    const arma::uword lo = postcov_level_ptr(L), hi = postcov_level_ptr(L + 1);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+    for(arma::uword idx = lo; idx < hi; ++idx){
+#ifdef _OPENMP
+      const int tid = omp_get_thread_num();
+#else
+      const int tid = 0;
+#endif
+      const arma::uword i = postcov_order(idx);
+      arma::vec& acc = postcov_acc[tid];
+      acc = s.col(i);                                              // r_i (own slot)
+      const arma::uvec& ck = postcov_child_k(i);
+      const arma::uvec& ct = postcov_child_t(i);
+      for(arma::uword c = 0; c < ck.n_elem; ++c){                  // + Σ d_k^{(t)} ⊙ g_k
+        const double* dcol = postcov_D[ck(c)].colptr(ct(c));    //   (= -B_{k,t}ᵀ s_k)
+        const double* gcol = g.colptr(ck(c));
+        for(int r = 0; r < (int)q; ++r) acc(r) += dcol[r] * gcol[r];
+      }
+      s.col(i) = postcov_L[i].t() * acc;                        // L_iᵀ
+      if(daggps[0].dag(i).n_elem)                                  // parents will read g_i
+        g.col(i) = postcov_E[i].t() * s.col(i);                 // g_i = E_iᵀ s_i
+    }
+  }
+
+  for(int L = 0; L < nlev; ++L){               // forward-solve U z = s
+    const arma::uword lo = postcov_level_ptr(L), hi = postcov_level_ptr(L + 1);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+    for(arma::uword idx = lo; idx < hi; ++idx){
+#ifdef _OPENMP
+      const int tid = omp_get_thread_num();
+#else
+      const int tid = 0;
+#endif
+      const arma::uword i = postcov_order(idx);
+      arma::vec& acc = postcov_acc[tid];
+      acc = s.col(i);                                              // s_i (own slot)
+      const arma::uvec& par = daggps[0].dag(i);
+      if(par.n_elem){
+        arma::vec& u = postcov_u[tid];                          // u = Σ_t d_i^{(t)} ⊙ z_par(t)
+        u.zeros();
+        for(arma::uword t = 0; t < par.n_elem; ++t){
+          const double* dcol = postcov_D[i].colptr(t);
+          const double* zcol = s.colptr(par(t));
+          for(int r = 0; r < (int)q; ++r) u(r) += dcol[r] * zcol[r];
+        }
+        acc += postcov_E[i] * u;                                // one gemv (+E_i u)
+      }
+      s.col(i) = postcov_L[i] * acc;                            // L_i
+    }
+  }
+
+  // transpose straight into the caller's z_w view (no Zout temp / std::copy)
+  arma::mat Zout(z_w, n, q, false, true);
+  Zout = s.t();                                 // n×q (outcome-major)
+}
+
+// Multivariate VADU: per-location q×q inverse of M_i = Q + diag_j(R_i^{(j)} w_i^{(j)})
+// (R_i^{(j)} = sqrtR_i^{(j)2}, w_i^{(j)} = invD_ij, 0 at missing).  M_i is SPD (Q SPD +
+// nonneg diagonal); rows independent → OpenMP-parallel.  See spiox.h bw_vadu_Minv.
+void SpIOX::build_vadu_Minv(){
+  bw_vadu_Minv.assign(n, arma::mat());
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int i = 0; i < (int)n; ++i){
+    arma::mat Mi = Q;
+    for(int j = 0; j < (int)q; ++j){
+      const double Rij = daggps[j].sqrtR(i) * daggps[j].sqrtR(i);     // R_i^{(j)}
+      const double wij = missing_mat(i, j) ? 0.0 : 1.0 / Ddiag(j);    // w_i^{(j)}
+      Mi(j, j) += Rij * wij;
+    }
+    bw_vadu_Minv[i] = arma::inv_sympd(arma::symmatu(Mi));
+  }
+}
+
+// Apply P_VADU^{-1} = H^{-1} M^{-1} H^{-ᵀ} to one W-block (r_w / z_w length nq,
+// outcome-major).  Separable & fully parallel: per-outcome H_j^{-ᵀ} solve (over q),
+// per-location q×q M_i^{-1} multiply (over n), per-outcome H_j^{-1} solve (over q).
+void SpIOX::vadu_mv_apply(const double* r_w, double* z_w){
+  arma::mat RW(const_cast<double*>(r_w), n, q, false, true);
+  arma::mat T(n, q);                                   // t_j = H_j^{-ᵀ} r_j
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int j = 0; j < (int)q; ++j) T.col(j) = daggps[j].Ht_solve_A(RW.col(j));
+
+  arma::mat Tt = T.t();                                // q×n: column i = t_i
+  arma::mat St(q, n);                                  // s_i = M_i^{-1} t_i
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int i = 0; i < (int)n; ++i) St.col(i) = bw_vadu_Minv[i] * Tt.col(i);
+  arma::mat S = St.t();                                // n×q
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int j = 0; j < (int)q; ++j){                     // z_j = H_j^{-1} s_j
+    arma::vec Zj = daggps[j].H_solve_A(S.col(j));
+    std::copy(Zj.begin(), Zj.end(), z_w + (arma::uword)j * n);
+  }
+}
 
 
 void SpIOX::update_Ddiag_gibbs(){
@@ -1500,57 +1749,46 @@ void SpIOX::latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update
   timings(4) += time_count(tstart);
   
   if(latent_model == 1){
-    // Joint BW PCG sampler — only path that uses a CG preconditioner.
-    // Two PCs survive: PRECOND_JACOBI (diag of joint operator) and
-    // PRECOND_POSTERIOR (block-diagonal on (B,W) with Σ-mix on W).
-    // PRECOND_PROBE auto-selects between them — see below.
+    // Block latent sampler.  Preconditioner dispatch (all precision-domain joint
+    // (B,W) PCG via gibbs_BW_block, or blocked W|B if joint_BW = false):
+    // PRECOND_JACOBI / VADU / POSTCOV; PRECOND_AUTO resolves to VADU.
     int cg_iter = 0;
     PrecondChoice precond_used_this_iter;
 
-    if(precond_choice == PRECOND_PROBE){
-      // Two-phase probe (5 sweeps each):
-      //   probe_count ∈ [0, 5)  : run POSTERIOR, accumulate iter sum and track max.
-      //   probe_count ∈ [5, 10) : run JACOBI with maxit cap = 2 · post_iter_max.
-      //                           If CG hits the cap without converging, JACOBI
-      //                           is disqualified for this sweep.
-      //   probe_count == 10     : decide.  JACOBI wins iff it converged on every
-      //                           probe sweep AND used fewer avg iters than
-      //                           POSTERIOR.  Otherwise lock in POSTERIOR.
-      //
-      // POSTERIOR is the safe first pick: it's a more expressive PC, so it gives
-      // us a converged iter count we can use as JACOBI's budget.  Trying JACOBI
-      // first risks wasting many sweeps if it diverges or stalls.
-      if(probe_count < probe_per_pc){
-        precond_used_this_iter = PRECOND_POSTERIOR;
-        gibbs_BW_block(cg_iter, PRECOND_POSTERIOR);
-        post_iter_sum += cg_iter;
-        if(cg_iter > post_iter_max) post_iter_max = cg_iter;
-
-      } else if(probe_count < 2 * probe_per_pc){
-        // First Jacobi probe sweep: lock in the cap from POSTERIOR's max iter.
-        if(probe_count == probe_per_pc) jac_iter_cap = 2 * post_iter_max;
-        precond_used_this_iter = PRECOND_JACOBI;
-        gibbs_BW_block(cg_iter, PRECOND_JACOBI, /*sampling=*/true,
-                       /*cg_maxit_override=*/jac_iter_cap);
-        jac_iter_sum += cg_iter;
-        // pcg_mf returns the iter at which it broke; if it equals the cap with
-        // ‖r‖/‖b‖ still above tol it didn't converge.  Use cg_iter >= cap as
-        // a conservative "did not converge" signal.
-        if(cg_iter >= jac_iter_cap) jac_converged_all = false;
-
+    // One full W-sampling sweep with PC `pc`, CG cap `cap` (0 = uncapped), returning
+    // the W-solve CG iter count.
+    //   joint_BW = true  : sample (B, W) jointly via gibbs_BW_block.
+    //   joint_BW = false : blocked — B|W (conjugate update_B), then W|B precision-domain
+    //                      (gibbs_w_block_precision); an ASIS non-centred B refresh is
+    //                      appended after the sweep (see below).
+    auto run_sweep = [&](PrecondChoice pc, int cap)->int{
+      int iters = 0;
+      if(joint_BW){
+        gibbs_BW_block(iters, pc, /*sampling=*/true, cap);
       } else {
-        // probe_count == 2 * probe_per_pc : decide.
-        const double avg_post = static_cast<double>(post_iter_sum) / probe_per_pc;
-        const double avg_jac  = static_cast<double>(jac_iter_sum)  / probe_per_pc;
-        const bool jacobi_wins = jac_converged_all && (avg_jac < avg_post);
-        precond_choice = jacobi_wins ? PRECOND_JACOBI : PRECOND_POSTERIOR;
-        precond_used_this_iter = precond_choice;
-        gibbs_BW_block(cg_iter, precond_choice);
+        if(sample_beta){
+          tstart = std::chrono::steady_clock::now();
+          update_B();
+          timings(0) += time_count(tstart);
+        }
+        gibbs_w_block_precision(iters, pc, /*sampling=*/true, cap);
       }
-      ++probe_count;
-    } else {
-      precond_used_this_iter = precond_choice;
-      gibbs_BW_block(cg_iter, precond_choice);
+      return iters;
+    };
+
+    // AUTO resolves to VADU; otherwise honour the explicit choice.
+    precond_used_this_iter = (precond_choice == PRECOND_AUTO) ? PRECOND_VADU : precond_choice;
+    cg_iter = run_sweep(precond_used_this_iter, 0);
+
+    // ASIS interweaving (blocked route only): a non-centred B update holding
+    // eta = XB + W fixed, then recover W.  Mirrors the latent_model 2/3 path and
+    // breaks the B–W posterior correlation that the blocked Gibbs leaves behind.
+    if(!joint_BW && sample_beta){
+      int asis_iters = 0;
+      tstart = std::chrono::steady_clock::now();
+      update_BW_asis(asis_iters, B, W, /*sampling=*/true);
+      YXB = Y - X * B;
+      timings(5) += time_count(tstart);
     }
 
     // Surface telemetry to the outer MCMC driver.
@@ -1560,10 +1798,9 @@ void SpIOX::latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update
     // Non-block latent samplers — they manage B, W, and any inner CG themselves.
     //   latent_model == 2 : single-site Gibbs (w_sequential_singlesite, no PC dispatch).
     //   latent_model == 3 : per-outcome / single-outcome sequential sampler
-    //                       (gibbs_w_sequential_byoutcome).  Honours JACOBI or
-    //                       POSTERIOR via the precond_choice enum.  PROBE
-    //                       falls back to POSTERIOR (per-outcome probe not
-    //                       implemented; POSTERIOR is the safe-default choice).
+    //                       (gibbs_w_sequential_byoutcome).  Honours JACOBI / VADU
+    //                       directly via precond_choice; AUTO and POSTCOV resolve
+    //                       to VADU (sampling=3's A_j is already per-outcome).
     if(sample_beta){
       tstart = std::chrono::steady_clock::now();
       update_B();
@@ -1575,12 +1812,13 @@ void SpIOX::latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update
       w_sequential_singlesite(theta_has_changed);
     }
     if(latent_model == 3){
-      const PrecondChoice pc =
-        (precond_choice == PRECOND_JACOBI) ? PRECOND_JACOBI : PRECOND_POSTERIOR;
+      // Per-outcome sequential sampler.  Honours JACOBI / VADU directly; AUTO (and
+      // POSTCOV, which has no per-outcome cross-coupling) resolve to VADU.
       int cg_iter_seq = 0;
-      gibbs_w_sequential_byoutcome(cg_iter_seq, pc);
+      PrecondChoice pc_used = (precond_choice == PRECOND_AUTO) ? PRECOND_VADU : precond_choice;
+      gibbs_w_sequential_byoutcome(cg_iter_seq, pc_used);
       last_cg_iter      = cg_iter_seq;
-      last_precond_used = static_cast<int>(pc);
+      last_precond_used = static_cast<int>(pc_used);
     }
     timings(5) += time_count(tstart);
 
@@ -1636,13 +1874,19 @@ void SpIOX::latent_vi(){
   };
   
   int cg_iter = 0;
-  // VI uses the joint BW block sampler (POSTERIOR PC by default; JACOBI is
-  // available via precond_choice override).  No probe phase here — VI runs
-  // many short steps and the per-call probe overhead would dominate.
+  // VI uses the joint BW block sampler.  Default PC is POSTCOV (the joint
+  // block-Vecchia posterior-covariance preconditioner); VADU / JACOBI stay
+  // selectable via a precond_choice override.
   const PrecondChoice use_pc =
-      (precond_choice == PRECOND_JACOBI) ? PRECOND_JACOBI : PRECOND_POSTERIOR;
+      (precond_choice == PRECOND_VADU || precond_choice == PRECOND_JACOBI)
+          ? precond_choice : PRECOND_POSTCOV;
   gibbs_BW_block(cg_iter, use_pc);
   checkpoint("gibbs_BW_block");
+
+  // Surface CG telemetry to the VI driver (mirrors latent_gibbs) so the fit
+  // loop can report CG iters / PC per printed iteration.
+  last_cg_iter      = cg_iter;
+  last_precond_used = static_cast<int>(use_pc);
   
   W_centering();
   checkpoint("W_centering #1");

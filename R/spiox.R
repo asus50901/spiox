@@ -1,7 +1,7 @@
 #' Fit GP-IOX models for multivariate spatial outcomes
 #'
 #' @description
-#' Fits Gaussian Process Independent Output (GP-IOX) models for multivariate spatial data. 
+#' Fits Gaussian Process with Inside-Out Cross-covariance (GP-IOX) for multivariate spatial data. 
 #' The function supports two primary model formulations (Response or Latent) and two 
 #' inference frameworks (Markov Chain Monte Carlo or Variational Inference). 
 #' 
@@ -51,24 +51,28 @@
 #'     \item `tol`: numeric. Convergence tolerance for Variational Inference. Defaults to `1e-2`.
 #'     \item `vi_pred_smp`: integer. Number of predictive samples to draw when using VI. Defaults to 0.
 #'     \item `cg_preconditioner`: character or integer. CG preconditioner for
-#'       the joint BW block sampler (`method = "latent"`, `fit = "mcmc"`,
-#'       `debug$sampling = 1L`). Choices:
+#'       the latent CG-based fits — the MCMC joint BW block sampler
+#'       (`debug$sampling = 1L`), the MCMC per-outcome sequential sampler
+#'       (`debug$sampling = 3L`), and the latent VI fit (`fit = "vi"`, which
+#'       always uses the joint block sampler). Choices:
 #'       \itemize{
-#'         \item `"auto"` (default): probe POSTERIOR for the first 5 Gibbs sweeps,
-#'           then JACOBI for the next 5 with a budget cap of `2 · max(POSTERIOR
-#'           CG iters)`. Lock in whichever converged in fewer CG iterations on
-#'           average (POSTERIOR by default if JACOBI hits the cap without
-#'           converging on any probe sweep).
+#'         \item `"auto"` (default): resolves to `"vadu"` for MCMC and to
+#'           `"postcov"` for the latent VI fit.
 #'         \item `"jacobi"`: diagonal of the joint precision operator. Cheap per
-#'           apply; usually weak.
-#'         \item `"posterior"`: block-diagonal-on-(B,W) preconditioner. Exact
-#'           dense Cholesky on the B block (per-outcome `p×p`), Σ-mixed
-#'           Vecchia-precision factors on the W block (per-outcome `H_A,j`
-#'           sandwiched with the correlation matrix of Σ). Built once per
-#'           Gibbs sweep; tends to use far fewer CG iters than JACOBI when Σ
-#'           has substantial off-diagonal cross-outcome structure.
+#'           apply; usually weak. Available only by explicit request.
+#'         \item `"vadu"`: Vecchia-approximation-with-diagonal-update
+#'           preconditioner (Kündig & Sigrist). Reuses the prior Vecchia factor
+#'           and folds the likelihood diagonal into it, coupling outcomes exactly
+#'           through Σ; no posterior factor is built per sweep. The default.
+#'         \item `"postcov"`: a single block-Vecchia factor of the \emph{joint}
+#'           posterior covariance with `q×q` blocks that couple all outcomes at a
+#'           location through `R_i = Λ_i Σ Λ_i` shrunk by the local datum. Far fewer
+#'           CG iterations than `"vadu"` on confounded / high-cross-correlation
+#'           problems, at roughly 2× the per-iteration cost. Block latent sampler
+#'           (`debug$sampling = 1L`) only; `debug$sampling = 3L` falls back to `"vadu"`.
 #'       }
-#'       Ignored for `debug$sampling != 1L` and for `method = "response"`.
+#'       Ignored for the single-site MCMC sampler (`debug$sampling = 2L`) and
+#'       for `method = "response"`.
 #'   }
 #' @param debug Optional named list of MCMC controls, primarily for targeted development and sampling restriction:
 #'   \itemize{
@@ -190,23 +194,42 @@ spiox <- function(Y, X, coords, m = 15,
     matern            = 1,
     nu                = 0.5,
     vi_pred_smp       = 0,
-    # CG preconditioner choice for the joint BW block sampler (sampling = 1).
-    # One of: "auto" (probe POSTERIOR vs JACOBI), "jacobi", "posterior".
-    # Ignored for other samplers and for method = "response".
-    cg_preconditioner = "auto"
+    # CG preconditioner choice for the latent MCMC samplers (sampling = 1 and 3).
+    # One of: "auto", "jacobi", "vadu", "postcov".  "auto" (default) resolves to
+    # "vadu".  Ignored for method = "response" and the single-site sampler (sampling = 2).
+    cg_preconditioner = "auto",
+    # Block latent sampler (debug$sampling = 1L) only: how B and W are drawn.
+    #   TRUE  (default): joint (B, W) PCG sample (gibbs_BW_block); the B-W coupling is
+    #                    preconditioned by a shared symmetric block Gauss-Seidel wrap.
+    #   FALSE          : blocked route — B|W (conjugate), W|B (precision-domain PCG),
+    #                    then an ASIS non-centred B refresh.  Forced FALSE for
+    #                    sampling != 1 (no joint block) and method = "response".
+    joint_BW = TRUE,
+    # How often the Σ/Ddiag-dependent preconditioner factors are rebuilt during MCMC.
+    # A preconditioner only speeds up CG and never shifts the target, so any cadence
+    # is valid; tracking the live Σ/Ddiag ("always") empirically beats freezing.
+    #   "always" (default): rebuild every sweep from the live Σ/Ddiag.
+    #   "auto"            : per-PC — "always" for postcov (cheap rebuild),
+    #                       "once" otherwise.
+    #   "once"            : build once at the autostart values, then freeze (exact).
+    # NOTE: "vadu" always rebuilds regardless (its factor is a trivially cheap
+    # dscale recompute).
+    cg_rebuild = "always"
   )
   opts <- modifyList(opts_defaults, if (is.null(opts)) list() else opts)
   opts$vi_pred_smp <- as.integer(opts$vi_pred_smp)
   stopifnot("opts$update_Theta must be length 3" = length(opts$update_Theta) == 3L)
 
   # Translate opts$cg_preconditioner from string to integer code expected by
-  # the C++ side.  Codes (sampling = 1, the joint BW block sampler):
-  #   0 = auto       (probe POSTERIOR for 5 sweeps, then JACOBI for 5 with a
-  #                   2·max(POSTERIOR iters) budget cap, lock in the winner)
-  #   1 = jacobi     (diagonal of the joint precision operator)
-  #   2 = posterior  (block-diagonal-on-(B,W) PC with exact dense B half and
-  #                   Σ-mixed Vecchia-precision W half)
-  cg_pc_codes <- c(auto = 0L, jacobi = 1L, posterior = 2L)
+  # the C++ side.  Codes (sampling = 1 block sampler and sampling = 3 per-outcome
+  # sequential sampler both honour all of these):
+  #   0 = auto       (resolves to vadu)
+  #   1 = jacobi     (diagonal of the precision operator; manual only)
+  #   2 = vadu       (Vecchia-approx-with-diagonal-update PC; Kündig & Sigrist)
+  #   3 = postcov (multivariate — one block-Vecchia factor of the JOINT posterior
+  #                   covariance, q×q blocks coupling all outcomes per location.
+  #                   sampling=1 only; sampling=3 falls back to vadu.)
+  cg_pc_codes <- c(auto = 0L, jacobi = 1L, vadu = 2L, postcov = 3L)
   cg_pc_key <- if (is.numeric(opts$cg_preconditioner)) {
     as.integer(opts$cg_preconditioner)
   } else {
@@ -219,6 +242,21 @@ spiox <- function(Y, X, coords, m = 15,
     code
   }
   opts$cg_preconditioner_int <- cg_pc_key
+
+  # Translate opts$cg_rebuild (preconditioner rebuild cadence) to integer:
+  #   0 = auto (always for vadu/postcov), 1 = always, 2 = once.
+  cg_rebuild_codes <- c(auto = 0L, always = 1L, once = 2L)
+  opts$cg_rebuild_int <- if (is.numeric(opts$cg_rebuild)) {
+    as.integer(opts$cg_rebuild)
+  } else {
+    code <- cg_rebuild_codes[tolower(as.character(opts$cg_rebuild))]
+    if (is.na(code)) {
+      stop("Invalid opts$cg_rebuild: '", opts$cg_rebuild,
+           "'. Use one of: ", paste(names(cg_rebuild_codes), collapse = ", "), ".")
+    }
+    code
+  }
+
 
 
   # Thread management
@@ -237,16 +275,45 @@ spiox <- function(Y, X, coords, m = 15,
     sample_Ddiag = TRUE
   )
   debug <- modifyList(debug_defaults, if (is.null(debug)) list() else debug)
-  
+
+  # joint_BW only applies to the block sampler (sampling=1); the single-site (2) and
+  # per-outcome sequential (3) samplers have no joint (B, W) block, so force it FALSE
+  # there rather than erroring on the joint_BW = TRUE default.
+  if (method == "latent" && as.integer(debug$sampling) != 1L) {
+    opts$joint_BW <- FALSE
+  }
+
   # ---------------------------------------------------------------------------
   # 4. Starting Values Initialization
   # ---------------------------------------------------------------------------
   auto_do <- is.character(starting) && length(starting) == 1 && starting == "auto"
-  
+
   if (!auto_do && !is.list(starting)) {
     stop("Invalid input for 'starting'. Specify 'auto' or provide a list.")
   }
-  
+
+  # Decide whether the starting values can be trusted as (untouched) autostart
+  # output.  TRUE for starting = "auto" or for an autostart() list left unchanged;
+  # FALSE for a user-built list or an autostart() list with any edited element.
+  # autostart() stamps a reference copy in attr(., "spiox_autostart_ref"); we
+  # recompute identity against it (see autostart()).
+  starting_edited <- FALSE       # autostart list that the user modified
+  starting_user   <- FALSE       # list not produced by autostart at all
+  if (auto_do) {
+    starting_is_autostart <- TRUE
+  } else {
+    ref <- attr(starting, "spiox_autostart_ref")
+    if (is.null(ref)) {
+      starting_is_autostart <- FALSE
+      starting_user <- TRUE
+    } else {
+      cur <- starting
+      attr(cur, "spiox_autostart_ref") <- NULL
+      starting_is_autostart <- identical(cur, ref)
+      starting_edited <- !starting_is_autostart
+    }
+  }
+
   if (auto_do) {
     # Generate automatic starting values
     starting <- autostart(Y, X, coords, method, m = m, opts$nu)
@@ -320,6 +387,22 @@ spiox <- function(Y, X, coords, m = 15,
     }
   }
   
+  # Warn when the starting values cannot be trusted as untouched autostart output
+  # for the latent MCMC sampler: the CG preconditioner is built (at least
+  # initially, and entirely under the default cg_rebuild = "once") from those
+  # values, so a poor start degrades CG efficiency.
+  if (!starting_is_autostart && method == "latent" && fit == "mcmc") {
+    src_msg <- if (starting_edited) {
+      "Starting values came from autostart() but at least one element was edited"
+    } else {
+      "Starting values were user-provided"
+    }
+    warning(src_msg, " (autostart_used = FALSE). The CG preconditioner is built ",
+            "from these starting values (only once under the default ",
+            "cg_rebuild = 'once'); a poor start can slow CG. Passing ",
+            "starting = 'auto' (or unmodified autostart() output) is a safer option.")
+  }
+
   # ---------------------------------------------------------------------------
   # 5. Model Dispatch
   # ---------------------------------------------------------------------------
@@ -356,9 +439,11 @@ spiox <- function(Y, X, coords, m = 15,
       update_Theta      = update_Theta_full,
       num_threads       = as.integer(opts$num_threads),
       sampling          = as.integer(debug$sampling),
-      cg_preconditioner = opts$cg_preconditioner_int
+      cg_preconditioner = opts$cg_preconditioner_int,
+      joint_BW          = isTRUE(opts$joint_BW),
+      cg_rebuild        = opts$cg_rebuild_int
     ),
-    
+
     "response:vi" = spiox_response_vi(
       Y[dag$order,,drop=F], X[dag$order,,drop=F], coords[dag$order,,drop=F],  
       dag$dag, dag_opts,
@@ -378,17 +463,26 @@ spiox <- function(Y, X, coords, m = 15,
       Beta_start   = Beta_start,
       W_start      = W_start[dag$order,,drop=F],
       Ddiag_start  = Ddiag_start,
-      matern       = opts$matern, 
+      matern       = opts$matern,
       num_threads  = as.integer(opts$num_threads),
-      print_every  = print_every, 
-      tol          = opts$tol, 
+      print_every  = print_every,
+      tol          = opts$tol,
       max_iter     = iter,
-      vi_pred_smp = opts$vi_pred_smp
+      vi_pred_smp = opts$vi_pred_smp,
+      cg_preconditioner = opts$cg_preconditioner_int
     ),
     
     stop("Unknown method/fit combination.")
   )
-  
+
+  # The single-site sampler (sampling = 2) has no CG solve, so any explicit
+  # cg_preconditioner choice is accepted but ignored.  Let the user know.
+  if (method == "latent" && fit == "mcmc" &&
+      as.integer(debug$sampling) == 2L && opts$cg_preconditioner_int > 0L) {
+    message("Note: cg_preconditioner is ignored for debug$sampling = 2L ",
+            "(single-site Gibbs has no CG solve).")
+  }
+
   # ---------------------------------------------------------------------------
   # 6. Format and Return Output
   # ---------------------------------------------------------------------------
@@ -435,6 +529,10 @@ spiox <- function(Y, X, coords, m = 15,
   out$call     <- match.call()
   out$method   <- method
   out$fit      <- fit
+  # TRUE when the run used trustworthy autostart values: starting = "auto" or an
+  # unmodified autostart() list.  FALSE for a user-built list or an autostart()
+  # list with any edited element.
+  out$autostart_used <- isTRUE(starting_is_autostart)
   out$gridded  <- gridded
   out$dag_opts <- dag_opts
   out$dag_info <- dag
