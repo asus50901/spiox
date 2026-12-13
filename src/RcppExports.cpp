@@ -239,6 +239,27 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// spiox_denoiseY
+Rcpp::List spiox_denoiseY(const arma::mat& X_new, const arma::mat& coords_new, const arma::mat& Y, const arma::mat& X, const arma::mat& coords, const arma::field<arma::uvec>& dag, const arma::cube& B, const arma::cube& theta, int matern, int num_threads, int print_every);
+RcppExport SEXP _spiox_spiox_denoiseY(SEXP X_newSEXP, SEXP coords_newSEXP, SEXP YSEXP, SEXP XSEXP, SEXP coordsSEXP, SEXP dagSEXP, SEXP BSEXP, SEXP thetaSEXP, SEXP maternSEXP, SEXP num_threadsSEXP, SEXP print_everySEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const arma::mat& >::type X_new(X_newSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type coords_new(coords_newSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type Y(YSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type X(XSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type coords(coordsSEXP);
+    Rcpp::traits::input_parameter< const arma::field<arma::uvec>& >::type dag(dagSEXP);
+    Rcpp::traits::input_parameter< const arma::cube& >::type B(BSEXP);
+    Rcpp::traits::input_parameter< const arma::cube& >::type theta(thetaSEXP);
+    Rcpp::traits::input_parameter< int >::type matern(maternSEXP);
+    Rcpp::traits::input_parameter< int >::type num_threads(num_threadsSEXP);
+    Rcpp::traits::input_parameter< int >::type print_every(print_everySEXP);
+    rcpp_result_gen = Rcpp::wrap(spiox_denoiseY(X_new, coords_new, Y, X, coords, dag, B, theta, matern, num_threads, print_every));
+    return rcpp_result_gen;
+END_RCPP
+}
 // spiox_H_list
 arma::field<arma::sp_mat> spiox_H_list(const arma::mat& coords, const arma::field<arma::uvec>& custom_dag, const arma::mat& Theta, int covariance_matern, int num_threads);
 RcppExport SEXP _spiox_spiox_H_list(SEXP coordsSEXP, SEXP custom_dagSEXP, SEXP ThetaSEXP, SEXP covariance_maternSEXP, SEXP num_threadsSEXP) {
@@ -467,6 +488,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_spiox_Sigma_identify", (DL_FUNC) &_spiox_Sigma_identify, 2},
     {"_spiox_iox_make_fij", (DL_FUNC) &_spiox_iox_make_fij, 11},
     {"_spiox_iox_make_fij0", (DL_FUNC) &_spiox_iox_make_fij0, 6},
+    {"_spiox_spiox_denoiseY", (DL_FUNC) &_spiox_spiox_denoiseY, 11},
     {"_spiox_spiox_H_list", (DL_FUNC) &_spiox_spiox_H_list, 5},
     {"_spiox_spiox_simulate", (DL_FUNC) &_spiox_spiox_simulate, 6},
     {"_spiox_spiox_response", (DL_FUNC) &_spiox_spiox_response, 18},

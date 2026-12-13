@@ -84,6 +84,10 @@ iox_make_fij0 <- function(coords, custom_dag, dag_opts, theta, cov_model_matern,
     .Call(`_spiox_iox_make_fij0`, coords, custom_dag, dag_opts, theta, cov_model_matern, num_threads)
 }
 
+spiox_denoiseY <- function(X_new, coords_new, Y, X, coords, dag, B, theta, matern = 1L, num_threads = 1L, print_every = 100L) {
+    .Call(`_spiox_spiox_denoiseY`, X_new, coords_new, Y, X, coords, dag, B, theta, matern, num_threads, print_every)
+}
+
 spiox_H_list <- function(coords, custom_dag, Theta, covariance_matern = 1L, num_threads = 1L) {
     .Call(`_spiox_spiox_H_list`, coords, custom_dag, Theta, covariance_matern, num_threads)
 }
