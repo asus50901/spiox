@@ -264,7 +264,10 @@ public:
   // defaulting hyperparams now (A_1, ... A_q = A = 2 for now)
   // assuming Sigma | a_j ~ IW(nu + q - 1, 2*nu*diag(a^{-1}))
   double hw_nu = 2.0;
-  double hw_A = 2.0;
+  //double hw_A = 2.0; 
+  double hw_A = 1.0;
+  // small A_j preserve the desirable behavior of HW near zero while introducing stronger regularization against large Sigma_ii.
+  // in hopes for smaller est. variability for the same est. bias reduction. Maybe going to overshrink some var, too.
   
   // HW aux variable updated by reciprocal (lambda_j = 1/a_j)
   arma::vec hw_lambda;
