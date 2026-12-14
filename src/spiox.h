@@ -259,6 +259,25 @@ public:
   //   latent models: IW(I, q) (psi = 1, nu = q). Sigma is a latent variance component next to the nugget, and Jeffreys
   //     would leave the posterior improper at Sigma -> 0.
   double sig_psi = 1.0, sig_nu = 0.0;
+  
+  // Huang-Wand IW prior for Sigma (only for latent MCMC & MEB-VI Now)
+  // defaulting hyperparams now (A_1, ... A_q = A = 2 for now)
+  // assuming Sigma | a_j ~ IW(nu + q - 1, 2*nu*diag(a^{-1}))
+  double hw_nu = 2.0;
+  double hw_A = 2.0;
+  
+  // HW aux variable updated by reciprocal (lambda_j = 1/a_j)
+  arma::vec hw_lambda;
+  
+  // Returning diag contribution for Sigma prior
+  double sigma_prior_scale(unsigned int j) const{
+    return hw_lambda.is_empty() ? sig_psi : 2.0 * hw_nu * hw_lambda(j);
+  }
+  
+  // for HW sampling for lambda_j ~ Gamma(1/2, A_j^{-2}) 
+  void update_HW_auxVar();
+  // end of Huang-Wand addition code
+  
   // For the block latent model (latent_model = 1):
   //   joint_BW = true  (default): sample (B, W) jointly via gibbs_BW_block.
   //   joint_BW = false          : blocked route — B|W (conjugate update_B),

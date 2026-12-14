@@ -317,6 +317,12 @@ Rcpp::List spiox_latent(const arma::mat& Y,
                   num_threads,
                   0);                 // vi_min_iter
 
+  //Huang-Wand prior
+  // initialize the HW prior for latent MCMC
+  iox_model.sig_nu = iox_model.hw_nu + q - 1.0;
+  iox_model.hw_lambda.set_size(q);
+  iox_model.hw_lambda.fill(1.0 / (2.0 * iox_model.hw_nu));
+  
   // Override the default AUTO choice if the caller requested a fixed preconditioner.
   // 0 = AUTO (resolves to VADU); a nonzero cg_preconditioner pins a fixed PC, honoured
   // directly by both the sampling=1 and sampling=3 samplers.
@@ -338,7 +344,7 @@ Rcpp::List spiox_latent(const arma::mat& Y,
   iox_model.cg_energy_tol = cg_energy_tol;
 
   // Outcome clusters sharing theta (cluster.cpp). Off when n_clusters is 0 or q: the original sampler runs untouched.
-  if(n_clusters > 0 && n_clusters < (int) q && sampling != 1) Rcpp::stop("n_clusters < q requires the block sampler (sampling = 1).");
+  if(n_clusters > 0 && n_clusters < (int) q && sampling != 1) Rcpp::stop("n_clusters < q requires the block sampler (sampling = 1)."); 
   iox_model.clu_setup(n_clusters, cluster_start, cluster_e0, sample_Sigma);
 
   // storage
@@ -570,7 +576,7 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
                            int vi_pred_smp = 0,
                            int cg_preconditioner = 0,
                            int iw_iter = 0, double iw_lr = 0.01, double iw_lr_df = 0.03){
-
+  
   // cg_preconditioner selector for the VI block (B,W) CG solve:
   //   0 = auto    (resolves to POSTCOV for the latent VI fit, see latent_vi())
   //   1 = JACOBI  2 = VADU  3 = POSTCOV
@@ -622,6 +628,13 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
                   matern,
                   num_threads, min_iter);
 
+  //Huang-Wand only for MEB-VI now // IWVI uses IW prior for Sigma
+  if(iw_iter == 0){
+    iox_model.sig_nu = iox_model.hw_nu + q - 1.0;
+    iox_model.hw_lambda.set_size(q);
+    iox_model.hw_lambda.fill(1.0/(2.0*iox_model.hw_nu));
+  }
+  
   // Pin a fixed PC if requested; cg_preconditioner = 0 (auto) leaves precond_choice
   // at AUTO, which latent_vi() resolves to POSTCOV.
   if(cg_preconditioner > 0){

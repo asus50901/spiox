@@ -955,16 +955,35 @@ arma::uvec SpIOX::upd_theta_collapsed(bool sample_beta){
         }
       }
       arma::mat Ln = Z.t() * Z;
-      for(int i=pX; i<k; i++){
-        Ln(i, i) += sig_psi;
+      // Old IW prior
+      // for(int i=pX; i<k; i++){
+      //   Ln(i, i) += sig_psi;
+      // }
+      
+      //new Huang-Wand prior
+      // make sure outcome-specific prior scales are aligned with the right columns of V_{-j}
+      int prior_col = pX;
+      for(unsigned int jc=0; jc<q; jc++){
+        if(jc != j) {
+          Ln(prior_col, prior_col) += sigma_prior_scale(jc);
+          ++prior_col;
+        }
       }
+      
       r.Lc = arma::chol(arma::symmatu(Ln), "lower");
       arma::vec w = arma::solve(arma::trimatl(r.Lc), Z.t() * yt);
       r.mn = arma::solve(arma::trimatu(r.Lc.t()), w);
-      r.bn = 0.5 * sig_psi + 0.5 * (arma::dot(yt, yt) - arma::dot(w, w));
+      // for IW
+      // r.bn = 0.5 * sig_psi + 0.5 * (arma::dot(yt, yt) - arma::dot(w, w));
+      //For HW prior
+      r.bn = 0.5*sigma_prior_scale(j)+0.5*(arma::dot(yt, yt)-arma::dot(w, w));
+      
       r.lp = 0.5 * dg.precision_logdeterminant - arma::accu(arma::log(r.Lc.diag())) - r.an * std::log(r.bn);
     } else {
-      r.bn = 0.5 * sig_psi + 0.5 * arma::dot(yt, yt);
+      // for IW
+      //r.bn = 0.5 * sig_psi + 0.5 * arma::dot(yt, yt);
+      //HW prior
+      r.bn = 0.5*sigma_prior_scale(j)+0.5*arma::dot(yt, yt);
       r.lp = 0.5 * dg.precision_logdeterminant - r.an * std::log(r.bn);
     }
     return r;
@@ -1608,8 +1627,12 @@ void SpIOX::W_centering(){
 }
 
 void SpIOX::update_Sigma_iwishart(){
-  // Sigma | V ~ IW(psi I + V^T V, n + nu) under the prior IW(psi I, nu) (Jeffreys in the response model; see spiox.h)
-  arma::mat Smean = V.t() * V + sig_psi * arma::eye(V.n_cols, V.n_cols);
+  // Sigma | V, lambda ~ HW(psi = V^T V + 2*nu*diag(lambda), n + nu + q - 1) under the prior HW(psi V^T V + 2*nu*diag(lambda), nu + q - 1) (IW Jeffreys in the response model; see spiox.h)
+  arma::mat Smean = V.t() * V;
+  for(unsigned int j = 0; j < q; j++){
+    Smean(j, j) += sigma_prior_scale(j); 
+    }
+  
   arma::mat Q_mean_post;
   
   try { 
@@ -1633,10 +1656,30 @@ void SpIOX::update_Sigma_iwishart(){
   //AplusT = Aplus.t();
 }
 
+// Updating Huang-Wand lambda_j = 1/a_j 
+// Draw lambda_j | Sigma ~ Gamma((nu + q)/2, A_j^{-2} + nu*Q_{jj})
+void SpIOX::update_HW_auxVar(){
+  const double shape = 0.5*(hw_nu + q);
+  const double base_rate = 1.0 / (hw_A * hw_A);
+  for(unsigned int j = 0; j < q; j++){
+    const double rate = base_rate + hw_nu * Q(j, j);
+    hw_lambda(j) = R::rgamma(shape, 1.0/rate);
+  }
+}
+
 void SpIOX::update_Sigma_vi(){
   if(latent_model > 0){
+    // Old IW prior
+    // update_running_means(VTV_ma, VTV);
+    // Sigma_UQ = arma::eye(q,q) + VTV_ma;
+    
+    //New HW prior
     update_running_means(VTV_ma, VTV);
-    Sigma_UQ = arma::eye(q,q) + VTV_ma;
+    Sigma_UQ = VTV_ma;
+    for(unsigned int j=0; j < q; j++){
+      Sigma_UQ(j,j) += sigma_prior_scale(j);
+    }
+    
   } else {
     arma::mat HX_mat(HX.memptr(), n, p * q, false, true);   // no-copy view of the cube
     arma::mat G = HX_mat.t() * HX_mat;                       // (pq x pq)
@@ -1661,6 +1704,19 @@ void SpIOX::update_Sigma_vi(){
   double df_post = sig_nu + n;
   Sigma = Sigma_UQ / (df_post - q - 1);  
   Q = arma::symmatu(df_post * arma::inv_sympd(Sigma_UQ));
+  
+  // Huang-Wand prior specific if() for updating hyperparameter lambda
+  // hw_lambda = E[lambda_j] = [(nu+q)/2]/(A_j^{-2} + nu*Q_{jj}).
+  if(!hw_lambda.is_empty()){
+    const double shape = 0.5 * (hw_nu + q);
+    const double base_rate = 1.0 / (hw_A * hw_A);
+    
+    for(unsigned int j = 0; j < q; j++){  
+      const double rate = base_rate + hw_nu * Q(j, j);
+      hw_lambda(j) = shape / rate;
+    }
+  }
+  
   Si = arma::chol(Q, "lower");
   S = arma::inv(arma::trimatl(Si));
   
@@ -1795,12 +1851,28 @@ void SpIOX::update_BWSigma_px(){
   
   const arma::mat Sigma_new = arma::symmatu(SA.t() * Sigma * SA);
   
-  const double nu0 = q;
+  // Old: for IW prior
+  // const double nu0 = q;
+  // double logdetA, sgnA;
+  // arma::log_det(logdetA, sgnA, SA);
+  // const double logr = -(nu0 + q) * logdetA
+  // - 0.5 * arma::trace(arma::inv_sympd(Sigma_new))
+  //   + 0.5 * arma::trace(Q);
+    
+  // For Huang-Wand
+  const double nu0 = sig_nu;
   double logdetA, sgnA;
   arma::log_det(logdetA, sgnA, SA);
-  const double logr = -(nu0 + q) * logdetA
-  - 0.5 * arma::trace(arma::inv_sympd(Sigma_new))
-    + 0.5 * arma::trace(Q);
+  const arma::mat Q_new = arma::inv_sympd(Sigma_new);
+  
+  double trace_diff = 0.0;
+  for(unsigned int j=0; j<q; j++){
+    trace_diff += sigma_prior_scale(j) * (Q_new(j, j) - Q(j, j));
+  }
+  
+  const double logr = -(nu0 + q) * logdetA - 0.5 * trace_diff;
+  // end of HW change
+    
     if(!(std::log(R::runif(0.0, 1.0)) < logr)){
       B = B_old; W = W_old; YXB = YXB_old;
       return;
@@ -1811,6 +1883,9 @@ void SpIOX::update_BWSigma_px(){
   S = arma::chol(Sigma, "upper");
   Si = arma::inv(arma::trimatu(S));
   Q = Si * Si.t();
+  
+  //new 
+  V = V*SA;
   
   // future
   //A = S.t();
@@ -1987,6 +2062,10 @@ void SpIOX::latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update
     //Rcpp::Rcout << "Sigma PX " << endl;
     // PX W~Sigma
     update_BWSigma_px();
+    
+    // HW updating lambda
+    if(!hw_lambda.is_empty()) update_HW_auxVar();
+    
     timings(2) += time_count(tstart); 
   }
   
